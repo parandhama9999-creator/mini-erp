@@ -225,6 +225,14 @@ fn journals_are_checked() {
     assert!(db.save_journal("", "x", &[l(1100, "100", "0", None), l(1010, "0", "100", None)]).is_err(), "receivable needs a party");
     db.save_journal("", "Old balance", &[l(1100, "100", "0", Some(ids.cus)), l(3100, "0", "100", None)]).unwrap();
     books_ok(&db);
+
+    // Opening balances are journals too, so the lists by age must count them.
+    db.save_journal("", "Old balance", &[l(3100, "70", "0", None), l(2000, "0", "70", Some(ids.sup))]).unwrap();
+    db.save_payment(PartyKind::Customer, ids.cus, "", 1010, d("40"), "", "", &[]).unwrap();
+    for (report, want) in [("receivables", json!("60")), ("payables", json!("70"))] {
+        let r = db.report(report, "", "", None).unwrap()["rows"][0].clone();
+        assert_eq!((&r["account"], &r["total"]), (&want, &want));
+    }
     assert!(msg(db.save_payment(PartyKind::Customer, ids.cus, "", 1010, d("0.004"), "", "", &[])).contains("greater than zero"));
 }
 
