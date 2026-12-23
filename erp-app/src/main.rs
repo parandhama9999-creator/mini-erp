@@ -1,4 +1,4 @@
-//! Tauri shell: opens the database and forwards UI calls to `erp_core::api`.
+//! Tauri shell: opens the data file and forwards UI calls to `erp_core::api`.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::Mutex;
@@ -7,12 +7,18 @@ use erp_core::{api::App, Db, Error};
 use serde_json::Value;
 use tauri::{Manager, State};
 
+/// The data file is opened by the first call, not before the window exists, so the
+/// window can show why it did not open. Until it opens, every call tries again.
 #[tauri::command]
-fn call(app: State<'_, Mutex<App>>, cmd: String, args: Value) -> Result<Value, Error> {
+fn call(handle: tauri::AppHandle, app: State<'_, Mutex<Option<App>>>, cmd: String, args: Value) -> Result<Value, Error> {
     // A poisoned lock only means an earlier call panicked; its transaction was
     // rolled back when dropped, so the connection is still good to use.
     let mut app = app.lock().unwrap_or_else(|e| e.into_inner());
-    app.call(&cmd, &args)
+    if app.is_none() {
+        let dir = handle.path().app_data_dir().map_err(|e| Error::Rule(e.to_string()))?;
+        *app = Some(App::new(Db::open_or_explain(&dir.join("erp.db"))?));
+    }
+    app.as_mut().expect("opened above").call(&cmd, &args)
 }
 
 /// Save an exported report to the Downloads folder. Returns the full path.
@@ -31,12 +37,7 @@ fn save_export(app: tauri::AppHandle, name: String, text: String) -> Result<Stri
 
 fn main() {
     tauri::Builder::default()
-        .setup(|app| {
-            let dir = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&dir)?;
-            app.manage(Mutex::new(App::new(Db::open(dir.join("erp.db"))?)));
-            Ok(())
-        })
+        .manage(Mutex::new(None::<App>))
         .invoke_handler(tauri::generate_handler![call, save_export])
         .run(tauri::generate_context!())
         .expect("failed to start Mini ERP");

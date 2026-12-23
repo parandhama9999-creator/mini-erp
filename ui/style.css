@@ -42,6 +42,7 @@ main > div > h2 { margin-bottom: 12px; }
 .welcome form { width: min(560px, 100%); background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 26px 28px; }
 .welcome form.small { width: min(360px, 100%); }
 .welcome h2 { margin-bottom: 6px; }
+.welcome p { overflow-wrap: anywhere; }
 .welcome .primary { width: 100%; padding: 8px; margin-top: 8px; }
 
 .legal { margin: 0; padding: 14px 18px; max-height: calc(100vh - 230px); overflow: auto; background: #fff; border: 1px solid var(--line); border-radius: 6px; font: 12.5px/1.5 Consolas, monospace; white-space: pre-wrap; }

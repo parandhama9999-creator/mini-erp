@@ -241,7 +241,44 @@ pub const SETTINGS: &[(&str, &str)] = &[
 
 impl Db {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::init(Connection::open(path)?)
+        use rusqlite::{ffi, DatabaseName, Error::SqliteFailure};
+        let conn = Connection::open(path)?;
+        // SQLite opens a read-only file without complaint, then fails at the first change, which is the sign-in.
+        if conn.is_readonly(DatabaseName::Main)? {
+            return Err(SqliteFailure(ffi::Error::new(ffi::SQLITE_READONLY), None).into());
+        }
+        Self::init(conn)
+    }
+
+    /// For the desktop app: open the data file, or say in plain words what is wrong
+    /// and what to do. The window has nothing else to show at that point.
+    pub fn open_or_explain(path: &Path) -> Result<Self> {
+        use rusqlite::ErrorCode::*;
+        let dir = path.parent().unwrap_or(path);
+        // If the folder cannot be made, opening the file fails as well and is explained below.
+        let _ = std::fs::create_dir_all(dir);
+        Self::open(path).map_err(|e| {
+            let Error::Db(cause) = &e else { return e };
+            let advice = match cause.sqlite_error_code() {
+                Some(NotADatabase | DatabaseCorrupt) => {
+                    "The data file is damaged. Do not delete it. To go back to the last backup:\n\
+                     1. Close Mini ERP and open the folder shown below.\n\
+                     2. Move erp.db, erp.db-wal and erp.db-shm to another folder and keep them.\n\
+                     3. Copy the newest file from \"backups\" into the folder and rename the copy to erp.db.\n\
+                     4. Start Mini ERP, sign in and use \"Check the books\" under Admin, Company."
+                }
+                Some(ReadOnly | PermissionDenied | CannotOpen) => {
+                    "Windows does not let Mini ERP change its data file. Open the folder shown below, right-click erp.db, \
+                     choose Properties and untick \"Read-only\". If it is not ticked, your Windows account needs full access to the folder."
+                }
+                Some(DatabaseBusy | DatabaseLocked) => {
+                    "Another program is using the data file. Close other Mini ERP windows, and wait for any backup or sync program to finish."
+                }
+                Some(DiskFull) => "The disk is full. Free some space first.",
+                _ => "Restart the PC and try again. If that does not help, send the reason below to whoever supports your Mini ERP.",
+            };
+            Error::Rule(format!("{advice}\nFolder: {}\nReason: {cause}", dir.display()))
+        })
     }
 
     pub fn open_in_memory() -> Result<Self> {

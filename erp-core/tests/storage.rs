@@ -38,6 +38,43 @@ fn data_survives_restart_and_backup() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// When the data file does not open, the message is all a customer has to go on.
+#[test]
+fn a_data_file_that_does_not_open_is_explained() {
+    let dir = std::env::temp_dir().join(format!("erp-bad-{}", std::process::id()));
+    let file = dir.join("erp.db");
+    let why = |case: &str| match Db::open_or_explain(&file) {
+        Ok(_) => panic!("{case}: must not open"),
+        Err(e) => e.to_string(),
+    };
+    let writable = |yes: bool| {
+        let mut p = std::fs::metadata(&file).unwrap().permissions();
+        p.set_readonly(!yes);
+        std::fs::set_permissions(&file, p).unwrap();
+    };
+    drop(Db::open_or_explain(&file).expect("makes the folder and a new file"));
+    let good = std::fs::read(&file).unwrap();
+
+    writable(false);
+    let msg = why("read-only");
+    assert!(msg.contains("untick \"Read-only\"") && msg.contains(dir.to_str().unwrap()), "{msg}");
+    writable(true);
+    drop(Db::open_or_explain(&file).expect("opens once the cause is gone, as \"Try again\" promises"));
+
+    let other = rusqlite::Connection::open(&file).unwrap();
+    other.pragma_update(None, "user_version", 99).unwrap();
+    drop(other);
+    assert!(why("newer").contains("newer version"), "an older program must not touch newer data");
+
+    for (case, bad) in [("other content", "this is not a database ".repeat(400).into_bytes()), ("cut short", good[..good.len() / 3].to_vec())] {
+        std::fs::write(&file, &bad).unwrap();
+        let msg = why(case);
+        assert!(msg.contains("damaged") && msg.contains("\"backups\"") && msg.contains("Do not delete"), "{msg}");
+        assert_eq!(std::fs::read(&file).unwrap(), bad, "the damaged file is left as it was, for recovery");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Documents carry the PC's local date, not UTC.
 #[test]
 fn dates_follow_the_pc_clock() {

@@ -161,8 +161,14 @@ async function enter() {
   await route();
   if (app.me.notice) dialog('Backup problem', h('div', {}, h('p', { className: 'err' }, app.me.notice), note("Your work is saved, but today's extra copy was not made. An administrator can check the folder under Admin, Company.")), null);
 }
+/** The data file did not open. `erp-core` says why and what to do, one line per step. */
+function blocked(why) {
+  const again = (e) => { e.preventDefault(); app.start(); };
+  $('app').replaceChildren(h('div', { className: 'welcome' }, h('form', { onsubmit: again }, h('h2', {}, 'Mini ERP cannot open its data'),
+    h('div', { role: 'alert' }, String(why).split('\n').map((line) => h('p', {}, line))), h('button', { className: 'primary' }, 'Try again'))));
+}
 app.start = async () => {
-  app.me = await api('me');
+  try { app.me = await api('me'); } catch (e) { return blocked(e); }
   document.querySelectorAll('dialog').forEach((d) => d.remove());
   return app.me.setup ? setup() : app.me.user ? enter() : login();
 };

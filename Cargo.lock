@@ -795,7 +795,7 @@ dependencies = [
 
 [[package]]
 name = "erp-app"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "erp-core",
  "serde_json",
@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "erp-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "argon2",
  "rusqlite",

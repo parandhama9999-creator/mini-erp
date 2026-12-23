@@ -46,6 +46,13 @@ jobs:
           $file = "MiniERP-$version-setup.exe"
           Copy-Item "target/release/bundle/nsis/*-setup.exe" "out/$file"
           "$((Get-FileHash "out/$file" -Algorithm SHA256).Hash.ToLower())  $file" | Tee-Object "out/SHA256SUMS.txt"
+      - name: Install the last release, update it, start it and uninstall it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --pattern '*-setup.exe' --dir last
+          $version = (Get-Content erp-app/tauri.conf.json | ConvertFrom-Json).version
+          ./tools/check-installer.ps1 -Last (Get-Item last/*-setup.exe).FullName -New (Get-Item out/*-setup.exe).FullName -Version $version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: installer

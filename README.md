@@ -58,11 +58,13 @@ It is a record-keeping tool, not tax or legal advice. Ask your accountant to che
 The installer is not signed with a publisher certificate yet, so Windows may show a "Windows protected your PC" message.
 Before continuing, compare the file with the SHA-256 value on the release page:
 
-    Get-FileHash .\MiniERP-1.0.0-setup.exe
+    Get-FileHash .\MiniERP-*-setup.exe
 
 On first start the app asks for your company and an administrator password. There is no default password, and a forgotten
 administrator password cannot be recovered. The data is in `%APPDATA%\com.minierp.desktop\erp.db`, with backups beside it.
 Exports are saved to your Downloads folder.
+
+To update, close Mini ERP and run the newer installer. Your data stays where it is.
 
 ### Restoring a backup
 
@@ -73,12 +75,36 @@ Exports are saved to your Downloads folder.
 
 Try this once on a spare PC before you depend on it.
 
+### Moving to another PC
+
+Install Mini ERP on the new PC and start it once, then close it. Copy the newest backup from the old PC and put it in place
+as described above. Then stop using the old PC, because the two copies do not update each other.
+
+## If something goes wrong
+
+| What you see | What to do |
+|---|---|
+| "Windows protected your PC" | The installer is not signed yet. Check the file as described under [Installing](#installing), then choose **More info** and **Run anyway**. |
+| The window stays empty or does not appear | Restart the PC. If that does not help, install the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) from Microsoft, which draws the window. Your data is not affected. |
+| "Mini ERP cannot open its data" | The message says whether the file is damaged, read-only, in use or from a newer version, and what to do about it. |
+| The set-up screen, although you have used the app before | Each Windows account has its own data, so first check that you are signed in to Windows as usual. If you are, the data file is missing. Do not set up again. [Restore a backup](#restoring-a-backup). |
+| "Wrong user name or password." | Check Caps Lock. An administrator can set a new password under Admin, Users. Keep two administrators, because a forgotten administrator password cannot be recovered. |
+| "Your role ... is not allowed to do this." | An administrator can change your role under Admin, Users. |
+| "Backup problem" | Your work is saved, but today's extra copy was not made. Check that the second backup folder, under Admin, Company, can be reached and has space. |
+| A lot "is on hold until its inspection is done" | Record the result under Quality, Inspections. |
+| The invoice preview lists missing details | Fill them in for the company, the customer or the item, then open the invoice again. |
+| Totals look wrong | Use "Check the books" under Admin, Company. Admin, Audit Log leads to the edit log, which shows who changed what and when. |
+
+If the problem stays, [open an issue](https://github.com/parandhama9999-creator/mini-erp/issues) with the version from the About
+screen, what you did, and the exact message. Issues are public, so leave out business data and personal details.
+
 ## Code
 
 - `erp-core/`: all business rules, permissions and storage. No screen code.
 - `erp-app/`: the desktop window (Tauri). It forwards every call to `erp-core/src/api.rs`.
 - `ui/`: the screens, in plain HTML, CSS and JavaScript with no build step.
 - `tools/notices.py`: writes `THIRD-PARTY-NOTICES.txt` and stops if a library's licence has not been reviewed.
+- `tools/check-installer.ps1`: used by GitHub to check that installing, updating and uninstalling keep the data.
 
 A database change goes into a new `schema_vN.sql` file. Files already released are never edited, so existing data can be upgraded.
 A new report needs only an entry in `reports.rs`.
@@ -101,6 +127,6 @@ GitHub tests every change and builds the installer from this source on its own W
 
 Copyright (c) 2026 parandhama9999-creator. All rights reserved. See [LICENSE.txt](LICENSE.txt) for the terms and
 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) for the libraries it uses.
-To buy a licence or report a problem, [open an issue](https://github.com/parandhama9999-creator/mini-erp/issues).
+To buy a licence, [open an issue](https://github.com/parandhama9999-creator/mini-erp/issues).
 Issues are public, so do not put business data or personal details in them.
 Pull requests are not accepted, so that the copyright stays with one owner.
