@@ -15,7 +15,7 @@ async function itemForm(i) {
   dialog(i ? `Edit ${i.code}` : 'New item', fields(['Item code', f.code], ['Description', f.name], ['Unit (NOS, KG, M)', f.uom], ['Category', f.category], ['HSN code', f.hsn], ['GST %', f.gst_rate], ['Standard cost', f.cost_price], ['Sale price', f.sale_price], ['Reorder level', f.reorder_level],
     ['Preferred supplier', s], ['Drawing or standard (printed on certificates)', f.spec, true], ['Hold every new lot until it is inspected', qc, true]), 'Save', async () => {
     const v = Object.fromEntries(Object.entries(f).map(([k, e]) => [k, e.classList.contains('num') ? dec(e) : e.value]));
-    await api('save_item', { item: { id: i?.id ?? 0, ...v, supplier_id: s.value ? Number(s.value) : null, needs_qc: qc.checked } });
+    await api('save_item', { item: { id: i?.id ?? 0, ...v, supplier_id: s.value ? Number(s.value) : null, needs_qc: qc.checked } }, i);
   });
 }
 const items = listScreen({
@@ -23,20 +23,20 @@ const items = listScreen({
   cols: [['code', 'Code'], ['name', 'Description'], ['category', 'Category'], ['uom', 'Unit'], ['hsn', 'HSN'], ['on_hand', 'In stock', 'num'], ['reorder_level', 'Reorder at', 'num'], ['cost_price', 'Cost', 'money'], ['sale_price', 'Sale price', 'money'], ['gst_rate', 'GST %', 'num'], ['', 'Inspection', (r) => (r.needs_qc ? 'Required' : '')]],
   mark: (r) => (Number(r.on_hand) < Number(r.reorder_level) ? 'low' : ''), empty: 'No items yet.',
   actions: [{ label: 'New item', free: true, primary: true, area: 'masters', run: () => itemForm(null) }, { label: 'Edit', open: true, area: 'masters', run: itemForm },
-    { label: 'Delete', area: 'masters', run: (r) => ask('Delete item', `Delete ${r.code} (${r.name})?`, 'Delete', () => api('delete_item', { id: r.id })) }],
+    { label: 'Delete', area: 'masters', run: (r) => ask('Delete item', `Delete ${r.code} (${r.name})?`, 'Delete', () => api('delete_item', { id: r.id }, r)) }],
 });
 
 function partyForm(kind, one, p) {
   const f = { code: text(p?.code), name: text(p?.name), contact: text(p?.contact), phone: text(p?.phone), email: text(p?.email), gstin: text(p?.gstin), state_code: select(stateList(), p?.state_code ?? ''), address: area(p?.address) }, days = num(p?.credit_days ?? 30);
   dialog(p ? `Edit ${p.code}` : `New ${one}`, fields(['Code', f.code], ['Name', f.name], ['Contact person', f.contact], ['Phone', f.phone], ['Email', f.email], ['GSTIN (blank if unregistered)', f.gstin], ['State', f.state_code], ['Credit days', days], ['Address', f.address, true]), 'Save', () =>
-    api('save_party', { party: { id: p?.id ?? 0, kind, credit_days: Number(dec(days)), ...Object.fromEntries(Object.entries(f).map(([k, e]) => [k, e.value])) } }));
+    api('save_party', { party: { id: p?.id ?? 0, kind, credit_days: Number(dec(days)), ...Object.fromEntries(Object.entries(f).map(([k, e]) => [k, e.value])) } }, p));
 }
 const parties = (title, one, kind) => listScreen({
   title, hint: 'Search code, name or GSTIN', load: (search) => api('list_parties', { kind, search }), empty: `No ${title.toLowerCase()} yet.`,
   cols: [['code', 'Code'], ['name', 'Name'], ['contact', 'Contact'], ['phone', 'Phone'], ['email', 'Email'], ['gstin', 'GSTIN'], ['state_code', 'State'], ['credit_days', 'Credit days', 'num']],
   actions: [{ label: `New ${one}`, free: true, primary: true, area: 'masters', run: () => partyForm(kind, one, null) }, { label: 'Edit', open: true, area: 'masters', run: (p) => partyForm(kind, one, p) },
     ...(canRead('accounts') ? [{ label: 'Statement', run: (p) => { sel.Report = { id: 'party_statement', ref_id: p.id }; app.go('Reports'); } }] : []),
-    { label: 'Delete', area: 'masters', run: (r) => ask(`Delete ${one}`, `Delete ${r.code} (${r.name})?`, 'Delete', () => api('delete_party', { id: r.id })) }],
+    { label: 'Delete', area: 'masters', run: (r) => ask(`Delete ${one}`, `Delete ${r.code} (${r.name})?`, 'Delete', () => api('delete_party', { id: r.id }, r)) }],
 });
 
 // ---------- quotations and orders ----------
@@ -74,7 +74,7 @@ export async function orderForm(kind, from = {}) {
     if (!party.id_()) throw `Choose the ${who.toLowerCase()} from the list.`;
     if (lines.some((l) => !l.item.id_())) throw 'Choose an item from the list on every line, or remove the empty line.';
     const no = await api('save_order', { order: { id: from.id ?? 0, kind, party_id: party.id_(), date: on.value, due_date: due.value, party_ref: ref.value, remarks: remarks.value, ship_to: shipTo.value,
-      lines: lines.map((l) => ({ item_id: l.item.id_(), qty: dec(l.qty), rate: dec(l.rate), disc_pct: dec(l.disc), gst_rate: dec(l.gst) })) } });
+      lines: lines.map((l) => ({ item_id: l.item.id_(), qty: dec(l.qty), rate: dec(l.rate), disc_pct: dec(l.disc), gst_rate: dec(l.gst) })) } }, from);
     toast(`${no} saved`);
   }, true);
 }
@@ -90,7 +90,7 @@ async function shipDialog(o, buy) {
     grid(['Item', 'Pending', buy ? 'Receive now' : 'Dispatch now', ...(buy ? [] : ['From lot'])], lines.map((l) => h('tr', {}, h('td', {}, `${l.code}: ${l.name}`), h('td', { className: 'num' }, `${fmt(l.pending)} ${l.uom}`), h('td', {}, l.input), buy ? null : h('td', {}, l.lot)))),
     h('br'), buy ? fields(['Heat or lot number', lot], ["Supplier's challan no.", ref], ['Remarks', remarks]) : fields(['Transport, vehicle or docket', transport], ['Remarks', remarks]),
     buy ? note('One receipt has one heat number. If the delivery has several heats, enter 0 for the others and post a receipt for each.') : null), buy ? 'Post receipt' : 'Post dispatch', async () => {
-    const [st, no] = await api('fulfil_order', { shipment: { id: o.id, lot: lot.value, party_ref: ref.value, transport: transport.value, remarks: remarks.value, lines: lines.map((l) => ({ line_id: l.id, qty: dec(l.input), lot: buy ? null : l.lot.lot() })) } });
+    const [st, no] = await api('fulfil_order', { shipment: { id: o.id, lot: lot.value, party_ref: ref.value, transport: transport.value, remarks: remarks.value, lines: lines.map((l) => ({ line_id: l.id, qty: dec(l.input), lot: buy ? null : l.lot.lot() })) } }, lines[0]);
     toast(`${no} posted. ${o.doc_no} is now ${st.toLowerCase()}.`);
   }, true);
 }
@@ -108,12 +108,12 @@ function orders(title, kind) {
       { label: 'Copy', area: mine, run: async (o) => orderForm(kind, { party_id: o.party_id, remarks: o.remarks, ship_to: o.ship_to, lines: await api('order_lines', { id: o.id }) }) },
       quote ? { label: 'Convert to sales order', area: mine, when: (o) => o.status === 'Open', run: (o) => {
         const ref = text();
-        dialog(`Convert ${o.doc_no}`, fields(["Customer's order no.", ref, true]), 'Create sales order', async () => { const no = await api('quote_to_order', { id: o.id, party_ref: ref.value }); toast(`${no} created`); return () => app.go('Sales Orders', null, no); });
+        dialog(`Convert ${o.doc_no}`, fields(["Customer's order no.", ref, true]), 'Create sales order', async () => { const no = await api('quote_to_order', { id: o.id, party_ref: ref.value }, o); toast(`${no} created`); return () => app.go('Sales Orders', null, no); });
       } } : { label: buy ? 'Receive goods' : 'Dispatch', area: 'stores', when: live, run: (o) => shipDialog(o, buy) },
       ...(quote ? [] : [{ label: buy ? 'Enter bill' : 'Create invoice', area: 'accounts', when: (o) => o.status !== 'Open' && o.status !== 'Cancelled', run: (o) => invoiceDialog(o, buy) }]),
       { label: 'Print', run: printOrder },
-      ...(quote ? [] : [{ label: 'Close early', area: mine, when: (o) => o.status === 'Partial', run: (o) => ask('Close order', `Close ${o.doc_no}? The pending quantity will no longer be expected.`, 'Close order', () => api('close_order', { id: o.id, kind })) }]),
-      { label: 'Cancel', area: mine, when: (o) => o.status === 'Open', run: (o) => ask(`Cancel ${one}`, `Cancel ${o.doc_no}?`, `Cancel ${one}`, () => api('cancel_order', { id: o.id, kind })) }],
+      ...(quote ? [] : [{ label: 'Close early', area: mine, when: (o) => o.status === 'Partial', run: (o) => ask('Close order', `Close ${o.doc_no}? The pending quantity will no longer be expected.`, 'Close order', () => api('close_order', { id: o.id, kind }, o)) }]),
+      { label: 'Cancel', area: mine, when: (o) => o.status === 'Open', run: (o) => ask(`Cancel ${one}`, `Cancel ${o.doc_no}?`, `Cancel ${one}`, () => api('cancel_order', { id: o.id, kind }, o)) }],
   });
 }
 
@@ -132,7 +132,7 @@ async function invoiceDialog(o, buy) {
   const on = date(today()), ref = text(), remarks = text();
   dialog(`${buy ? 'Bill from' : 'Invoice to'} ${o.party_name}`, h('div', {}, fields([buy ? 'Bill date' : 'Invoice date', on], buy ? ["Supplier's bill number", ref] : null, ['Remarks', remarks]),
     grid(['Item', buy ? 'Received, not billed' : 'Dispatched, not invoiced', 'Quantity now', 'Rate', 'Disc %', 'GST %'], lines.map((l) => h('tr', {}, h('td', {}, `${l.code}: ${l.name}`), h('td', { className: 'num' }, `${fmt(l.to_bill)} ${l.uom}`), h('td', {}, l.q), buy ? h('td', {}, l.r) : h('td', { className: 'num' }, fmt(l.rate)), h('td', { className: 'num' }, fmt(l.disc_pct)), h('td', { className: 'num' }, fmt(l.gst_rate)))))), buy ? 'Post bill' : 'Post invoice', async () => {
-    const no = await api('create_invoice', { kind: buy ? 'PI' : 'SI', order_id: o.id, date: on.value, party_ref: ref.value, remarks: remarks.value, lines: lines.map((l) => ({ order_line_id: l.id, qty: dec(l.q), rate: buy ? dec(l.r) : null })) });
+    const no = await api('create_invoice', { kind: buy ? 'PI' : 'SI', order_id: o.id, date: on.value, party_ref: ref.value, remarks: remarks.value, lines: lines.map((l) => ({ order_line_id: l.id, qty: dec(l.q), rate: buy ? dec(l.r) : null })) }, lines[0]);
     toast(`${no} posted`);
     if (!buy) return async () => { const i = (await api('list_invoices', { side: 'sales', search: no }))[0]; if (i) printInvoice(i.id); };
   }, true);
@@ -153,7 +153,7 @@ async function noteDialog(i, buy) {
   const on = date(today()), reason = text(), stock = check(true);
   dialog(`${buy ? 'Debit note' : 'Credit note'} against ${i.doc_no}`, h('div', {}, fields(['Date', on], ['Reason', reason], [buy ? 'Send the goods back from stock' : 'Goods came back to stock (held until inspected)', stock, true]),
     grid(['Item', 'Can be returned', 'Quantity', ...(buy ? ['From lot'] : [])], lines.map((l) => h('tr', {}, h('td', {}, `${l.code}: ${l.name}`), h('td', { className: 'num' }, `${fmt(l.returnable)} ${l.uom}`), h('td', {}, l.q), buy ? h('td', {}, l.lot) : null)))), 'Post note', async () => {
-    toast(`${await api('create_note', { id: i.id, date: on.value, reason: reason.value, move_stock: stock.checked, lines: lines.map((l) => ({ line_id: l.id, qty: dec(l.q), lot: l.lot?.lot() ?? null })) })} posted`);
+    toast(`${await api('create_note', { id: i.id, date: on.value, reason: reason.value, move_stock: stock.checked, lines: lines.map((l) => ({ line_id: l.id, qty: dec(l.q), lot: l.lot?.lot() ?? null })) }, lines[0])} posted`);
   }, true);
 }
 
@@ -166,7 +166,7 @@ function invoices(title, side) {
     actions: [{ label: buy ? 'New bill' : 'New invoice', free: true, primary: true, area: 'accounts', run: () => chooseOrder(buy) }, { label: 'Print', open: true, run: (i) => printInvoice(i.id) },
       { label: buy ? 'Pay' : 'Receive payment', area: 'accounts', when: (i) => own(i) && Number(i.balance) > 0, run: (i) => paymentDialog(buy ? 'S' : 'C', i) },
       { label: buy ? 'Debit note' : 'Credit note', area: 'accounts', when: own, run: (i) => noteDialog(i, buy) },
-      { label: 'Cancel', area: 'accounts', when: own, run: (i) => ask('Cancel', `Cancel ${i.doc_no}? The number stays used and the entry is reversed.`, `Cancel ${i.doc_no}`, () => api('cancel_invoice', { id: i.id })) }],
+      { label: 'Cancel', area: 'accounts', when: own, run: (i) => ask('Cancel', `Cancel ${i.doc_no}? The number stays used and the entry is reversed.`, `Cancel ${i.doc_no}`, () => api('cancel_invoice', { id: i.id }, i)) }],
   });
 }
 

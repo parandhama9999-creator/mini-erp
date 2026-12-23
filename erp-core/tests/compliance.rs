@@ -90,11 +90,12 @@ fn edit_log_keeps_before_and_after() {
     let mut app = app(Db::open_in_memory().unwrap(), json!({ "company_name": "Test Co", "state_code": "36" }));
     let mut item = app.call("list_items", &json!({ "search": "FG-RIV" })).unwrap()[0].clone();
     item["sale_price"] = json!("2.75");
-    app.call("save_item", &json!({ "item": item })).unwrap();
-    app.call("save_item", &json!({ "item": item })).unwrap(); // nothing changed, nothing logged
+    app.call("save_item", &json!({ "item": item, "seen": app.seen() })).unwrap();
+    app.call("list_items", &json!({})).unwrap();
+    app.call("save_item", &json!({ "item": item, "seen": app.seen() })).unwrap(); // nothing changed, nothing logged
     app.call("save_party", &json!({ "party": { "kind": "C", "code": "X1", "name": "Short Lived", "credit_days": 30 } })).unwrap();
     let id = app.call("list_parties", &json!({ "kind": "C", "search": "X1" })).unwrap()[0]["id"].clone();
-    app.call("delete_party", &json!({ "id": id })).unwrap();
+    app.call("delete_party", &json!({ "id": id, "seen": app.seen() })).unwrap();
     let log = app.call("report", &json!({ "id": "edit_log" })).unwrap();
     let seen: Vec<_> = log["rows"].as_array().unwrap().iter().filter(|r| r["record"] == "FG-RIV-0408" || r["record"] == "X1").collect();
     let brief: Vec<_> = seen.iter().map(|r| (r["action"].as_str().unwrap(), r["username"].as_str().unwrap())).collect();
@@ -152,7 +153,8 @@ fn daily_backup_runs_at_sign_in_and_failure_is_shown() {
     assert!(dir.join("backups/erp-20200101-000000.db").exists(), "manual backups are never removed");
     assert_eq!(Db::open(second.join(format!("TestCo-daily-{today}.db"))).unwrap().check_books().unwrap(), Vec::<String>::new());
     let use_folder = |a: &mut App, p: &std::path::Path| {
-        a.call("save_settings", &json!({ "settings": { "company_name": "Test Co", "state_code": "36", "backup_folder": p } })).unwrap();
+        a.call("settings", &json!({})).unwrap();
+        a.call("save_settings", &json!({ "seen": a.seen(), "settings": { "company_name": "Test Co", "state_code": "36", "backup_folder": p } })).unwrap();
         a.call("me", &json!({})).unwrap()["notice"].as_str().unwrap().to_string()
     };
     // A new folder is tried as soon as it is saved.
@@ -169,7 +171,7 @@ fn daily_backup_runs_at_sign_in_and_failure_is_shown() {
 
 #[test]
 fn licence_can_be_read_before_setup() {
-    let l = App::new(Db::open_in_memory().unwrap()).call("legal", &json!({})).unwrap();
+    let l = erp_core::api::legal();
     assert!(l["licence"].as_str().unwrap().starts_with("MINI ERP SOFTWARE LICENCE"));
     assert!(l["notices"].as_str().unwrap().contains("Mozilla Public License Version 2.0"));
 }

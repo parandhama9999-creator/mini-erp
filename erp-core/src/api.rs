@@ -1,22 +1,30 @@
 //! One entry point for any user interface: a command name plus JSON arguments.
 //!
-//! The Tauri window and the local dev server both call this, so they cannot
-//! drift apart. Sign-in, permissions and the audit trail are enforced here and
-//! not in the screens, so no screen can bypass them.
+//! The window on this PC and the windows on other PCs all call this, so they
+//! cannot drift apart. Sign-in, permissions, the audit trail and the check that
+//! nobody overwrites someone else's work are enforced here and not in the
+//! screens, so no screen can bypass them.
+
+use std::sync::{Arc, Mutex};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::auth::{User, ROLES};
-use crate::{registers, reports, rule, Db, Error, InvoiceKind, PartyKind, Result, SETTINGS};
+use crate::{registers, reports, rule, today, Db, Error, InvoiceKind, PartyKind, Result, SETTINGS};
 
-/// A database plus whoever is signed in.
+/// One window and whoever is signed in there. All windows share one database.
 pub struct App {
-    pub db: Db,
+    db: Arc<Mutex<Db>>,
     user: Option<User>,
-    /// Shown after sign-in; blank when all is well.
+    /// Why the last daily backup failed; blank when all is well.
     notice: String,
+    /// The day of the last daily backup, or of the last try.
+    backed_up: String,
+    /// The other PC this window is on; blank on the PC that has the data.
+    pc: String,
+    seen: i64,
 }
 
 fn arg<T: DeserializeOwned>(args: &Value, key: &str) -> Result<T> {
@@ -52,84 +60,173 @@ fn access(cmd: &str, a: &Value) -> Option<(&'static str, bool)> {
         "attendance" | "payroll" => ("hr", false),
         "mark_attendance" | "post_payroll" | "pay_salaries" => ("hr", true),
         "list_users" | "audit_log" | "db_path" | "check_books" => ("admin", false),
-        "save_user" | "save_settings" | "backup" => ("admin", true),
+        "save_user" | "save_settings" | "backup" | "share" => ("admin", true),
+        "share_status" => ("admin", false),
         _ => return None,
     })
 }
 
+/// Does this command change data, so that doing it twice would matter?
+pub fn changes(cmd: &str, a: &Value) -> bool {
+    cmd == "change_password" || access(cmd, a).is_some_and(|(_, write)| write)
+}
+
+/// The licence and the notices. They need no data and no sign-in, because setting up means accepting the licence.
+pub fn legal() -> Value {
+    json!({ "version": crate::VERSION, "licence": include_str!("../../LICENSE.txt"), "notices": include_str!("../../THIRD-PARTY-NOTICES.txt") })
+}
+
+/// The records that a command replaces, or that the user decided from: (table, column, value).
+/// If someone else has changed one since it was shown, the command is refused. A blank column means the whole table.
+/// Commands that only add something of their own, such as logging work, are not listed.
+fn based_on(cmd: &str, a: &Value) -> Vec<(&'static str, &'static str, i64)> {
+    let of = |v: &Value| v.as_i64().unwrap_or(0);
+    let id = of(&a["id"]);
+    let order = |id| vec![("orders", "id", id), ("order_lines", "order_id", id)];
+    let found = match cmd {
+        "save_item" => vec![("items", "id", of(&a["item"]["id"]))],
+        "delete_item" => vec![("items", "id", id)],
+        "save_party" => vec![("parties", "id", of(&a["party"]["id"]))],
+        "delete_party" => vec![("parties", "id", id)],
+        "save_register" | "delete_register" => a["table"].as_str().and_then(|t| registers::find(t).ok()).map(|r| (r.table, "id", id)).into_iter().collect(),
+        "save_order" => order(of(&a["order"]["id"])),
+        "cancel_order" | "close_order" | "quote_to_order" => order(id),
+        "fulfil_order" => order(of(&a["shipment"]["id"])),
+        "create_invoice" => order(of(&a["order_id"])),
+        "create_note" | "cancel_invoice" => vec![("invoices", "id", id), ("invoices", "against_id", id)],
+        "save_payment" => vec![("payments", "party_id", of(&a["party_id"]))],
+        "allocate_payment" => vec![("allocations", "payment_id", id)],
+        "save_account" if a["new"] != true => vec![("accounts", "id", of(&a["code"]))],
+        "save_bom_line" => vec![("boms", "parent_id", of(&a["parent_id"]))],
+        "delete_bom_line" => vec![("boms", "id", id)],
+        "save_routing_line" => vec![("routings", "item_id", of(&a["item_id"]))],
+        "delete_routing_line" => vec![("routings", "id", id)],
+        "save_plan_line" => vec![("quality_plans", "item_id", of(&a["item_id"]))],
+        "delete_plan_line" => vec![("quality_plans", "id", id)],
+        // Stores and production work on the same order at the same time, each on their own part of it.
+        "issue_materials" | "return_material" => vec![("wo_materials", "wo_id", id)],
+        "report_production" => vec![("work_orders", "id", id)],
+        "close_wo" | "cancel_wo" => vec![("work_orders", "id", id), ("wo_materials", "wo_id", id)],
+        "complete_inspection" => vec![("inspections", "id", id)],
+        "post_payroll" => return vec![("employees", "", 0), ("attendance", "", 0)],
+        "save_user" => vec![("users", "id", id)],
+        "save_settings" => return vec![("settings", "", 0)],
+        _ => vec![],
+    };
+    found.into_iter().filter(|r| r.2 != 0).collect() // 0 is a new record
+}
+
 impl App {
     pub fn new(db: Db) -> Self {
-        App { db, user: None, notice: String::new() }
+        App { db: Arc::new(Mutex::new(db)), user: None, notice: String::new(), backed_up: String::new(), pc: String::new(), seen: 0 }
     }
 
-    fn me(&self) -> Result<Value> {
+    /// A window on another PC, for the same data. Nobody is signed in there yet.
+    pub fn on_pc(&self, pc: &str) -> Self {
+        App { db: Arc::clone(&self.db), user: None, notice: String::new(), backed_up: String::new(), pc: pc.to_string(), seen: 0 }
+    }
+
+    /// Who is signed in; blank if nobody is.
+    pub fn username(&self) -> &str {
+        self.user.as_ref().map_or("", |u| &u.username)
+    }
+
+    /// The number of the last change in the edit log that the answer to the last call includes.
+    /// A later call that changes what was shown sends it back as `seen`.
+    pub fn seen(&self) -> i64 {
+        self.seen
+    }
+
+    fn me(&self, db: &Db) -> Result<Value> {
         let areas: Vec<&str> = ["sales", "purchase", "stores", "production", "quality", "accounts", "hr", "admin", "masters"].to_vec();
         let user = self.user.as_ref().map(|u| {
             json!({ "username": u.username, "full_name": u.full_name, "role": u.role,
                     "read": areas.iter().filter(|a| u.can(a, false)).collect::<Vec<_>>(), "write": areas.iter().filter(|a| u.can(a, true)).collect::<Vec<_>>() })
         });
-        Ok(json!({ "setup": !self.db.has_users()?, "user": user, "company": self.db.setting("company_name")?, "notice": self.notice }))
+        Ok(json!({ "setup": !db.has_users()?, "user": user, "company": db.setting("company_name")?, "notice": self.notice }))
     }
 
     /// A failed backup must not stop anyone working, but it must be seen.
-    fn back_up_daily(&mut self) {
-        self.notice = self.db.daily_backup().err().map(|e| e.to_string()).unwrap_or_default();
+    fn back_up_daily(&mut self, db: &Db) -> Result<()> {
+        self.backed_up = today(&db.conn)?;
+        self.notice = db.daily_backup().err().map(|e| e.to_string()).unwrap_or_default();
         if !self.notice.is_empty() {
-            let _ = self.db.audit("system", "daily backup failed", &self.notice);
+            db.audit("system", "daily backup failed", &self.notice)?;
         }
+        Ok(())
     }
 
+    /// Run one command. The windows take turns, so each call sees the finished work of all calls before it.
     pub fn call(&mut self, cmd: &str, a: &Value) -> Result<Value> {
+        let shared = Arc::clone(&self.db);
+        // A poisoned lock only means an earlier call panicked; its transaction was
+        // rolled back when dropped, so the connection is still good to use.
+        let mut db = shared.lock().unwrap_or_else(|e| e.into_inner());
+        self.seen = db.last_change()?;
+        self.answer(&mut db, cmd, a)
+    }
+
+    fn answer(&mut self, db: &mut Db, cmd: &str, a: &Value) -> Result<Value> {
         let text = |k: &str| -> Result<String> { Ok(arg::<Option<String>>(a, k)?.unwrap_or_default()) };
+        if !self.pc.is_empty() && ["setup", "share", "share_status"].contains(&cmd) {
+            return rule("This can only be done on the main PC itself.");
+        }
+        // Looked up every time, so that a new role, a new password or a disabled user counts at once on every PC.
+        self.user = match &self.user {
+            Some(u) => db.still_valid(u)?,
+            None => None,
+        };
         match cmd {
-            "me" => return self.me(),
-            // Readable before sign-in, because setting up means accepting the licence.
-            "legal" => {
-                return Ok(json!({ "version": env!("CARGO_PKG_VERSION"), "licence": include_str!("../../LICENSE.txt"),
-                                  "notices": include_str!("../../THIRD-PARTY-NOTICES.txt") }))
-            }
+            "me" => return self.me(db),
             "setup" => {
-                if self.db.has_users()? {
+                if db.has_users()? {
                     return rule("Setup is already done.");
                 }
-                self.db.act_as(&text("username")?);
-                self.db.save_settings(&arg(a, "settings")?)?;
-                self.db.save_user(0, &text("username")?, &text("full_name")?, "Admin", true, &text("password")?)?;
+                db.act_as(&text("username")?);
+                db.save_settings(&arg(a, "settings")?)?;
+                db.save_user(0, &text("username")?, &text("full_name")?, "Admin", true, &text("password")?)?;
                 if arg::<Option<bool>>(a, "sample")?.unwrap_or(false) {
-                    self.db.seed_demo()?;
+                    db.seed_demo()?;
                 }
-                self.user = Some(self.db.login(&text("username")?, &text("password")?)?);
-                self.back_up_daily();
-                return self.me();
+                self.user = Some(db.login(&text("username")?, &text("password")?)?);
+                self.back_up_daily(db)?;
+                return self.me(db);
             }
             "login" => {
                 self.user = None;
-                match self.db.login(&text("username")?, &text("password")?) {
+                match db.login(&text("username")?, &text("password")?) {
                     Ok(u) => {
-                        self.db.act_as(&u.username);
-                        self.db.audit(&u.username, "login", "")?;
+                        db.audit(&u.username, "login", &self.pc)?;
                         self.user = Some(u);
-                        self.back_up_daily();
+                        self.back_up_daily(db)?;
                     }
                     Err(e) => {
-                        self.db.audit(&text("username")?, "login failed", "")?;
+                        db.audit(&text("username")?, "login failed", &self.pc)?;
                         return Err(e);
                     }
                 }
-                return self.me();
+                return self.me(db);
             }
             "logout" => {
                 self.user = None;
-                return self.me();
+                return self.me(db);
             }
             _ => {}
         }
         let Some(user) = self.user.clone() else {
             return rule("Please sign in.");
         };
+        db.act_as(&user.username); // the last call may have come from another PC
+        if self.backed_up != today(&db.conn)? {
+            self.back_up_daily(db)?; // Mini ERP may stay open for weeks without a new sign-in
+        }
+        if cmd == "pulse" {
+            return json(&self.notice);
+        }
         if cmd == "change_password" {
-            self.db.change_password(&user, &text("old")?, &text("new")?)?;
-            self.db.audit(&user.username, cmd, "")?;
+            // Signs this person out on every other PC, but not here.
+            self.user = Some(db.change_password(&user, &text("old")?, &text("new")?)?);
+            db.audit(&user.username, cmd, "")?;
             return Ok(Value::Null);
         }
         let Some((area, write)) = access(cmd, a) else {
@@ -138,18 +235,20 @@ impl App {
         if !user.can(area, write) {
             return rule(format!("Your role ({}) is not allowed to do this.", user.role));
         }
-        let out = run(&mut self.db, &user, cmd, a)?;
+        db.unchanged(&based_on(cmd, a), a["seen"].as_i64().unwrap_or(0))?;
+        let out = run(db, &user, cmd, a)?;
         if cmd == "save_settings" {
-            self.back_up_daily(); // tries a newly chosen backup folder at once
+            self.back_up_daily(db)?; // tries a newly chosen backup folder at once
         }
         if write {
             let mut shown = a.clone();
             if let Some(o) = shown.as_object_mut() {
                 o.remove("password");
+                o.remove("seen");
             }
             let result = if out.is_null() { String::new() } else { format!(" => {out}") };
             let detail: String = format!("{shown}{result}").chars().take(600).collect();
-            self.db.audit(&user.username, cmd, &detail)?;
+            db.audit(&user.username, cmd, &detail)?;
         }
         Ok(out)
     }
@@ -160,6 +259,8 @@ fn run(db: &mut Db, user: &User, cmd: &str, a: &Value) -> Result<Value> {
     let id = || arg::<i64>(a, "id");
     match cmd {
         // ---------- system ----------
+        // Here they only pass the checks above. The answer itself comes from `erp-net`.
+        "share" | "share_status" => Ok(Value::Null),
         "dashboard" => json(db.dashboard(user.can("accounts", false))?),
         "db_path" => json(db.path()),
         "settings" => Ok(json!({ "values": db.settings()?, "fields": SETTINGS })),
@@ -208,7 +309,8 @@ fn run(db: &mut Db, user: &User, cmd: &str, a: &Value) -> Result<Value> {
             if db.order_doc(id()?)?["kind"] != a["kind"] {
                 return rule("Order not found.");
             }
-            json(if cmd == "cancel_order" { db.cancel_order(id()?)? } else { db.close_order(id()?)? })
+            let done = if cmd == "cancel_order" { db.cancel_order(id()?) } else { db.close_order(id()?) };
+            json(done?)
         }
         "quote_to_order" => json(db.quote_to_order(id()?, &text("party_ref")?)?),
         "fulfil_order" => json(db.fulfil_order(&arg(a, "shipment")?)?),
@@ -281,7 +383,7 @@ fn run(db: &mut Db, user: &User, cmd: &str, a: &Value) -> Result<Value> {
         }
         "cancel_invoice" => json(db.cancel_invoice(id()?)?),
         "list_accounts" => json(db.list_accounts()?),
-        "save_account" => json(db.save_account(arg(a, "code")?, &text("name")?, &text("kind")?)?),
+        "save_account" => json(db.save_account(arg(a, "code")?, &text("name")?, &text("kind")?, a["new"] == true)?),
         "list_vouchers" => json(db.list_vouchers(&text("search")?, &text("kind")?)?),
         "voucher_lines" => json(db.voucher_lines(id()?)?),
         "save_journal" => {
@@ -300,10 +402,43 @@ fn run(db: &mut Db, user: &User, cmd: &str, a: &Value) -> Result<Value> {
 
         // ---------- people ----------
         "attendance" => json(db.attendance(&text("month")?)?),
-        "mark_attendance" => json(db.mark_attendance(id()?, &text("day")?, &text("status")?)?),
+        "mark_attendance" => json(db.mark_attendance(id()?, &text("day")?, &text("status")?, &text("was")?)?),
         "payroll" => json(db.payroll(&text("month")?)?),
         "post_payroll" => json(db.post_payroll(&text("month")?)?),
         "pay_salaries" => json(db.pay_salaries(&text("month")?, arg(a, "account_id")?, &text("date")?)?),
         _ => rule(format!("Unknown command: {cmd}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_that_stays_open_makes_a_backup_every_day() {
+        let dir = std::env::temp_dir().join(format!("mini-erp-days-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Db::open(dir.join("erp.db")).unwrap());
+        let call = |app: &mut App, cmd: &str, a: Value| app.call(cmd, &a).unwrap();
+        call(&mut app, "setup", json!({ "username": "boss", "password": "unit-test-pass-1", "settings": { "company_name": "Test Co", "state_code": "36" } }));
+        let copy = dir.join(format!("backups/daily-{}.db", app.backed_up));
+        assert!(copy.exists());
+        // While it is the same day, a copy that somebody removed is not made again and again.
+        std::fs::remove_file(&copy).unwrap();
+        assert_eq!(call(&mut app, "pulse", json!({})), "");
+        assert!(!copy.exists());
+        // The next day, without a new sign-in.
+        app.backed_up = "2020-01-01".into();
+        assert_eq!(call(&mut app, "pulse", json!({})), "");
+        assert!(copy.exists());
+        // It fails: work goes on, and the window is told.
+        std::fs::remove_file(&copy).unwrap();
+        std::fs::remove_dir_all(dir.join("backups")).unwrap();
+        std::fs::write(dir.join("backups"), "a file is in the way").unwrap();
+        app.backed_up = "2020-01-01".into();
+        assert!(call(&mut app, "list_items", json!({})).is_array());
+        assert_ne!(call(&mut app, "pulse", json!({})), "");
+        drop(app);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

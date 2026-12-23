@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, ToSql};
+use rusqlite::{Connection, ToSql, TransactionBehavior};
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::Serialize;
@@ -45,6 +45,9 @@ pub use quality::ResultLine;
 pub use rust_decimal::Decimal as Dec;
 pub use stock::{LotBalance, Move};
 pub use trace::{Direction, TraceNode};
+
+/// PCs that share data must have the same version.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Errors: `Rule` is a business-rule message meant for the user.
 #[derive(Debug, thiserror::Error)]
@@ -285,8 +288,10 @@ impl Db {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // If Mini ERP is open twice on this PC, one waits for the other's change instead of failing in the middle of its own.
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
         let user = Arc::new(Mutex::new("system".to_string()));
         clock::register(&conn, user.clone())?;
         // Before anything that writes: this refuses data from a newer version.

@@ -23,7 +23,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install $env:RUST_VERSION --profile minimal --no-self-update && rustup default $env:RUST_VERSION
-      - run: cargo test -p erp-core --locked --no-fail-fast
+      - run: cargo test -p erp-core -p erp-net --locked --no-fail-fast
 
   installer:
     runs-on: windows-2025

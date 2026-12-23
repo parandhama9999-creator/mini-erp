@@ -3,10 +3,10 @@
 //! Database triggers write it inside the same transaction as the change, so no
 //! part of the app can skip it, and there is no setting that turns it off.
 
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use serde_json::{Map, Value};
 
-use crate::{from_db, Result};
+use crate::{from_db, optional, rule, Db, Result};
 
 /// INTEGER columns that hold plain numbers. All others hold millionths.
 const PLAIN: &[&str] = &["id", "active", "needs_qc", "credit_days", "seq", "ok", "system", "against_line", "days", "paid", "interval_days"];
@@ -61,6 +61,34 @@ pub(crate) fn protect(conn: &Connection, upgraded: bool) -> Result<()> {
     }
     tx.commit()?;
     Ok(())
+}
+
+impl Db {
+    /// The number of the newest change.
+    pub(crate) fn last_change(&self) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT COALESCE(MAX(id),0) FROM edit_log", [], |r| r.get(0))?)
+    }
+
+    /// Refuse to go on if one of `records` (table, column, value) was changed after change number `seen`,
+    /// which is what the user was looking at. This also catches a deleted record whose id was used again.
+    pub(crate) fn unchanged(&self, records: &[(&str, &str, i64)], seen: i64) -> Result<()> {
+        if !records.is_empty() && seen > self.last_change()? {
+            return rule("The data was replaced after you opened this, for example by a backup. Nothing was saved. Close this and open it again to see the current data.");
+        }
+        for (table, column, value) in records {
+            let last = optional(self.conn.query_row(
+                "SELECT COALESCE(NULLIF(u.full_name,''),l.username), substr(l.at,12,5), l.action='DELETE' FROM edit_log l LEFT JOIN users u ON u.username=l.username
+                 WHERE l.id>?1 AND l.tbl=?2 AND (?3='' OR CASE ?3 WHEN 'id' THEN l.row_id ELSE json_extract(COALESCE(l.after,l.before),'$.'||?3) END=?4) ORDER BY l.id DESC LIMIT 1",
+                params![seen, table, column, value],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)),
+            ))?;
+            if let Some((who, at, deleted)) = last {
+                let did = if deleted && *column == "id" { "deleted" } else { "changed" };
+                return rule(format!("{who} {did} this at {at}, after you opened it. Nothing was saved. Close this and open it again to see the current data."));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn shown(key: &str, v: &Value) -> String {

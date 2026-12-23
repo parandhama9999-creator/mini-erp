@@ -17,10 +17,10 @@ export async function paymentDialog(kind, inv) {
   const cus = kind === 'C', [ps, accounts] = await Promise.all([api('list_parties', { kind }), banks()]);
   if (!ps.length) return toast(`Create a ${cus ? 'customer' : 'supplier'} first.`, true);
   const party = picker(partyOpts(ps), inv?.party_id), on = date(today()), account = select(accounts, 1010), amount = num(inv?.balance), ref = text('', { placeholder: 'UTR or cheque number' }), remarks = text(), slot = h('div');
-  let match;
+  let match, open;
   const load = guard(async () => {
     if (!party.id_()) return slot.replaceChildren();
-    const open = await api('open_invoices', { id: party.id_() });
+    open = await api('open_invoices', { id: party.id_() });
     match = matching(open, () => dec(amount));
     const mine = open.find((i) => i.id === inv?.id);
     if (mine) mine.a.value = mine.balance;
@@ -30,7 +30,7 @@ export async function paymentDialog(kind, inv) {
   await load();
   dialog(cus ? 'Receipt from customer' : 'Payment to supplier', h('div', {}, note('This records money that has already moved. It does not send a payment.'), fields([cus ? 'Customer' : 'Supplier', party], ['Date', on], [cus ? 'Received into' : 'Paid from', account], ['Amount', amount], ['Reference', ref], ['Remarks', remarks]), slot), 'Record', async () => {
     if (!party.id_()) throw 'Choose a name from the list.';
-    toast(`${await api('save_payment', { kind, party_id: party.id_(), date: on.value, account_id: Number(account.value), amount: dec(amount), ref: ref.value, remarks: remarks.value, allocations: match.value() })} recorded`);
+    toast(`${await api('save_payment', { kind, party_id: party.id_(), date: on.value, account_id: Number(account.value), amount: dec(amount), ref: ref.value, remarks: remarks.value, allocations: match.value() }, open)} recorded`);
   }, true);
 }
 const payments = listScreen({
@@ -39,7 +39,7 @@ const payments = listScreen({
   actions: [{ label: 'New receipt', free: true, primary: true, area: 'accounts', run: () => paymentDialog('C') }, { label: 'New payment', free: true, primary: true, area: 'accounts', run: () => paymentDialog('S') },
     { label: 'Match to invoices', area: 'accounts', when: (p) => Number(p.unallocated) > 0, run: async (p) => {
       const m = matching(await api('open_invoices', { id: p.party_id }), () => p.unallocated);
-      dialog(`Match ${p.doc_no}`, h('div', {}, note(`${money(p.unallocated)} is not matched yet.`), m.node), 'Match', () => api('allocate_payment', { id: p.id, allocations: m.value() }), true);
+      dialog(`Match ${p.doc_no}`, h('div', {}, note(`${money(p.unallocated)} is not matched yet.`), m.node), 'Match', () => api('allocate_payment', { id: p.id, allocations: m.value() }, p), true);
     } }, { label: 'Print voucher', open: true, run: printPayment }],
 });
 
@@ -71,7 +71,7 @@ const journal = listScreen({
 function accountDialog(a) {
   const code = num(a?.id ?? ''), name = text(a?.name), kind = select(['Asset', 'Liability', 'Equity', 'Income', 'Expense'], a?.kind);
   code.disabled = kind.disabled = !!a;
-  dialog(a ? `Rename ${a.id}` : 'New account', fields(['Code', code], ['Type', kind], ['Name', name, true]), 'Save', () => api('save_account', { code: Number(dec(code)), name: name.value, kind: kind.value }));
+  dialog(a ? `Rename ${a.id}` : 'New account', fields(['Code', code], ['Type', kind], ['Name', name, true]), 'Save', () => api('save_account', { new: !a, code: Number(dec(code)), name: name.value, kind: kind.value }, a));
 }
 const accounts = listScreen({
   title: 'Chart of Accounts', hint: 'Search code or name', filter: 'kind', local: true, load: async () => (await api('list_accounts')).map((a) => ({ ...a, side: Number(a.balance) < 0 ? 'Cr' : Number(a.balance) > 0 ? 'Dr' : '', shown: Math.abs(a.balance) })),
@@ -89,7 +89,13 @@ async function attendance(root) {
     const { days, rows } = await api('attendance', { month }), nos = Array.from({ length: days }, (_, i) => String(i + 1).padStart(2, '0'));
     if (!rows.length) return box.replaceChildren(note('No active employees. Add them under Employees.'));
     const cells = {};
-    const mark = async (r, d, v) => { await api('mark_attendance', { id: r.id, day: `${month}-${d}`, status: v }); r.marks[d] = v; const b = cells[r.id + d]; b.textContent = v; b.className = v; };
+    const mark = async (r, d, v) => {
+      const b = cells[r.id + d], was = r.marks[d] ?? '';
+      if (b.busy) return; // clicked again before the answer came
+      b.busy = true;
+      try { await api('mark_attendance', { id: r.id, day: `${month}-${d}`, was, status: v }); } catch (e) { await load(); throw e; } finally { b.busy = false; }
+      r.marks[d] = v; b.textContent = v; b.className = v;
+    };
     box.replaceChildren(h('div', { className: 'tbl tall att' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Employee'), nos.map((d) => h('th', {}, h('button', { type: 'button', disabled: !write, title: 'Mark everyone still blank as present', onclick: guard(async () => { for (const r of rows) if (!r.marks[d]) await mark(r, d, 'P'); }) }, Number(d)))))),
       h('tbody', {}, rows.map((r) => h('tr', {}, h('td', {}, `${r.code} ${r.name}`), nos.map((d) => { const v = r.marks[d] ?? ''; const b = h('button', { type: 'button', disabled: !write, className: v, ariaLabel: `${r.name}, day ${Number(d)}`, onclick: guard(() => mark(r, d, NEXT[r.marks[d] ?? ''])) }, v); cells[r.id + d] = b; return h('td', {}, b); })))))));
   });
@@ -100,7 +106,7 @@ async function payroll(root) {
   const box = h('div');
   const load = guard(async () => {
     const rows = await api('payroll', { month }), some = (s) => rows.some((r) => r.status === s);
-    box.replaceChildren(h('div', { className: 'bar acts' }, can('hr') ? [Object.assign(btn('Post payroll', () => ask('Post payroll', `Post salaries for ${month}? Attendance for the month can no longer be changed.`, 'Post payroll', () => api('post_payroll', { month })), 'primary'), { disabled: !some('Not posted') }),
+    box.replaceChildren(h('div', { className: 'bar acts' }, can('hr') ? [Object.assign(btn('Post payroll', () => ask('Post payroll', `Post salaries for ${month}? Attendance for the month can no longer be changed.`, 'Post payroll', () => api('post_payroll', { month }, rows)), 'primary'), { disabled: !some('Not posted') }),
       Object.assign(btn('Record salaries paid', guard(async () => {
         const acc = select([[1000, '1000 Cash'], [1010, '1010 Bank']], 1010), on = date(today());
         dialog(`Salaries paid for ${month}`, h('div', {}, note('This records money that has already moved. It does not send a payment.'), fields(['Paid from', acc], ['Date', on])), 'Record', async () => { toast(`Recorded ${money(await api('pay_salaries', { month, account_id: Number(acc.value), date: on.value }))}`); });
@@ -126,14 +132,14 @@ export async function registerScreens() {
       }));
       dialog(row ? `Edit ${r.one}` : `New ${r.one}`, fields(...r.cols.map((c, i) => [c.label + (c.required ? ' *' : ''), inputs[i], ['notes', 'problem', 'root_cause', 'action', 'task'].includes(c.key)])), 'Save', () => {
         const value = (c, e) => { if (c.kind !== 'ref') return c.kind === 'num' || c.kind === 'int' ? e.value.replace(/,/g, '') : e.value; if (e.input.value && !e.id_()) throw `Choose the ${c.label.toLowerCase()} from the list.`; return e.id_() ?? ''; };
-        return api('save_register', { table: r.table, id: row?.id ?? 0, row: Object.fromEntries(r.cols.map((c, i) => [c.key, value(c, inputs[i])])) });
+        return api('save_register', { table: r.table, id: row?.id ?? 0, row: Object.fromEntries(r.cols.map((c, i) => [c.key, value(c, inputs[i])])) }, row);
       });
     };
     out[r.title] = listScreen({
       title: r.title, filter: r.cols.find((c) => c.kind === 'choice')?.key, load: (search) => api('register_rows', { table: r.table, search }), empty: `No ${r.title.toLowerCase()} yet.`,
       cols: r.cols.map((c) => [c.kind === 'ref' ? c.key + '_text' : c.key, c.label, type(c)]), mark: (x) => (x.next_due && x.next_due <= today() && !['Won', 'Lost', 'Closed'].includes(x.stage ?? x.status) ? 'low' : ''),
       actions: [{ label: `New ${r.one}`, free: true, primary: true, area: r.area, run: () => form(null) }, { label: 'Edit', open: true, area: r.area, run: form },
-        { label: 'Delete', area: r.area, run: (x) => ask(`Delete ${r.one}`, `Delete ${x.code ?? x.task}?`, 'Delete', () => api('delete_register', { table: r.table, id: x.id })) }],
+        { label: 'Delete', area: r.area, run: (x) => ask(`Delete ${r.one}`, `Delete ${x.code ?? x.task}?`, 'Delete', () => api('delete_register', { table: r.table, id: x.id }, x)) }],
     });
   }
   return out;
@@ -184,14 +190,43 @@ export function companyFields(defs, values = {}) {
 }
 async function company(root) {
   const [s, path] = await Promise.all([api('settings'), api('db_path')]), form = companyFields(s.fields, s.values);
-  root.append(h('div', { className: 'panel' }, form.node, btn('Save company details', guard(async () => { await api('save_settings', { settings: form.value() }); toast('Saved'); await app.start(); }), 'primary')),
-    h('div', { className: 'panel' }, h('h3', {}, 'Data'), h('p', {}, 'Database: ' + path), note('A backup is made automatically at the first sign-in each day, in a "backups" folder beside the database. The last 30 are kept. Set a second folder above, on another drive, so a disk failure cannot take both.'), h('div', { className: 'bar' }, btn('Back up now', guard(async () => toast('Backup saved: ' + (await api('backup'))))),
+  root.append(h('div', { className: 'panel' }, form.node, btn('Save company details', guard(async () => { await api('save_settings', { settings: form.value() }, s); toast('Saved'); await app.start(); }), 'primary')),
+    h('div', { className: 'panel' }, h('h3', {}, 'Data'), h('p', {}, `Database${app.net.there ? ` on ${app.net.name}` : ''}: ${path}`), note('A backup is made automatically at the first sign-in each day, in a "backups" folder beside the database. The last 30 are kept. Set a second folder above, on another drive, so a disk failure cannot take both.'), h('div', { className: 'bar' }, btn('Back up now', guard(async () => toast(`Backup saved${app.net.there ? ` on ${app.net.name}` : ''}: ${await api('backup')}`))),
       btn('Check the books', guard(async () => { const bad = await api('check_books'); dialog('Check the books', bad.length ? h('ul', { className: 'err' }, bad.map((b) => h('li', {}, b))) : h('p', {}, 'Stock, production, receivables, payables and the general ledger all agree.'), null); })))));
 }
 function userDialog(u, roles) {
   const f = { username: text(u?.username), full_name: text(u?.full_name), role: select(roles, u?.role ?? 'Viewer'), password: h('input', { type: 'password', autocomplete: 'new-password' }) }, active = check(u ? u.status === 'Active' : true);
   dialog(u ? `Edit ${u.username}` : 'New user', fields(['User name', f.username], ['Full name', f.full_name], ['Role', f.role], [u ? 'New password (blank: keep)' : 'Password (8 or more characters)', f.password], ['May sign in', active, true]), 'Save', () =>
-    api('save_user', { id: u?.id ?? 0, active: active.checked, ...Object.fromEntries(Object.entries(f).map(([k, e]) => [k, e.value])) }));
+    api('save_user', { id: u?.id ?? 0, active: active.checked, ...Object.fromEntries(Object.entries(f).map(([k, e]) => [k, e.value])) }, u));
+}
+const clock = () => new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+async function sharing(root) {
+  if (app.net.there) return root.append(h('div', { className: 'panel' }, h('p', {}, 'This PC works with the data on ', h('b', {}, app.net.name), '. Sharing is turned on and off there.'), note('To use another main PC, or the data on this PC, sign out and choose "Change" on the sign-in page.')));
+  const s = await api('share_status'), set = (args) => async () => { await api('share', args); };
+  const stop = btn('Stop sharing', () => ask('Stop sharing', 'Other PCs can then no longer work with the data. The code stays the same for the next time.', 'Stop sharing', set({ on: false })));
+  if (!s.on) {
+    return root.append(h('div', { className: 'panel' }, h('p', {}, 'Several PCs in your office can work with the same data at the same time. This PC keeps the data and becomes the main PC. It must be switched on, with Mini ERP open, whenever others want to work. While it shares, it does not go to sleep by itself.'),
+      note('Other PCs need a code that you get here, and everyone signs in with their own user name. What the PCs send each other is encrypted.'), btn('Share with other PCs', guard(async () => { await api('share', { on: true }); await app.show(); }), 'primary')));
+  }
+  root.failed = !!s.trouble; // then app.js draws this screen again until sharing works
+  if (s.trouble) return root.append(h('div', { className: 'panel' }, h('p', { className: 'err' }, s.trouble), h('div', { className: 'bar' }, btn('Try again', guard(async () => { await api('share', { on: true }); await app.show(); }), 'primary'), stop)));
+  const [first, ...rest] = s.addresses, pcs = h('div'), at = h('span', { className: 'muted' });
+  const list = (l) => { pcs.replaceChildren(table([['pc', 'PC'], ['', 'Signed in', (p) => p.user || 'Nobody yet']], l, { empty: 'No other PC is connected now.' })); at.textContent = `at ${clock()}`; };
+  list(s.pcs);
+  root.append(h('div', { className: 'panel' }, h('h3', {}, 'Connect another PC'), h('ol', {}, h('li', {}, `Install Mini ERP ${s.version} there. All PCs need the same version.`), h('li', {}, 'On its first page, choose "Connect to it". If it already has data of its own, choose "Work with the data on another PC" when you sign in.'), h('li', {}, 'Enter this address and code, then sign in with your own user name:')),
+    h('table', { className: 'facts big' }, h('tr', {}, h('th', {}, 'Address'), h('td', {}, first)), h('tr', {}, h('th', {}, 'Code'), h('td', {}, s.code))),
+    h('div', { className: 'bar' }, btn('Copy both', guard(async () => { await navigator.clipboard.writeText(`Mini ERP, connect to the main PC\r\nAddress: ${first}\r\nCode: ${s.code}\r\n`); toast('Copied. Paste it into either box on the other PC.'); }), 'primary'),
+      btn('New code', () => ask('New code', 'All other PCs are disconnected and need the new code. Do this when somebody who knows the code should no longer connect.', 'Make a new code', set({ on: true, new_code: true }))), stop),
+    rest.length ? note(`If this address does not work, try ${rest.join(' or ')}.`) : null, note('Give the code only to people who work here.')),
+  h('div', { className: 'panel' }, h('h3', {}, 'Connected now ', at), pcs),
+  h('div', { className: 'panel' }, h('h3', {}, 'If another PC cannot connect'), h('ul', {}, h('li', {}, 'Windows asks once whether Mini ERP may use the network. Allow it for private networks. To do that later on this PC, open Windows Security, "Firewall & network protection", "Allow an app through firewall", and tick "Private" for Mini ERP.'),
+    h('li', {}, 'Windows must treat the office network as private on this PC: Settings, "Network & internet", then the properties of the Wi-Fi or Ethernet connection. Choose "Private" only for a network that you trust, never for one in a café or hotel.'), h('li', {}, 'Both PCs must be on the same network. Guest Wi-Fi is usually a separate one.'))));
+  const watch = async () => {
+    if (!root.isConnected) return; // another screen is open
+    try { const now = await api('share_status'); if (now.code !== s.code) return; list(now.pcs); } catch { return; }
+    setTimeout(watch, 5000);
+  };
+  setTimeout(watch, 5000);
 }
 let roles = [];
 const users = listScreen({
@@ -209,4 +244,4 @@ async function about(root) {
     h('div', { className: 'bar' }, btn('Licence', show(l.licence)), btn('Parts made by others', show(l.notices)))), out);
 }
 
-export default { About: about, 'Receipts & Payments': payments, 'Day Book': journal, 'Chart of Accounts': accounts, Attendance: attendance, Payroll: payroll, Reports: reports, Company: company, Users: users, 'Audit Log': audit };
+export default { About: about, 'Receipts & Payments': payments, 'Day Book': journal, 'Chart of Accounts': accounts, Attendance: attendance, Payroll: payroll, Reports: reports, Company: company, Users: users, Sharing: sharing, 'Audit Log': audit };

@@ -70,35 +70,35 @@ const planning = listScreen({
 // ---------- what an item is made of, how, and what is checked ----------
 const bom = perItem({
   title: 'Bills of Material', area: 'production', one: 'component', load: (id) => api('bom', { id }), flag: () => api('bom_parents'), empty: 'No components. Add one to make this item producible.',
-  cols: (it) => [['code', 'Component'], ['name', 'Description'], ['qty_per', `Per 1 ${it.uom}`, 'num'], ['uom', 'Unit']], del: (l) => api('delete_bom_line', { id: l.id }),
-  edit: async (it, l) => {
+  cols: (it) => [['code', 'Component'], ['name', 'Description'], ['qty_per', `Per 1 ${it.uom}`, 'num'], ['uom', 'Unit']], del: (l) => api('delete_bom_line', { id: l.id }, l),
+  edit: async (it, l, lines) => {
     const items = (await api('list_items')).filter((i) => i.id !== it.id), comp = picker(itemOpts(items), l?.component_id), qty = num(l?.qty_per);
     comp.input.disabled = !!l;
     dialog(l ? `Change ${l.code}` : `Add component to ${it.code}`, fields(['Component', comp, true], [`Quantity per 1 ${it.uom}`, qty]), 'Save', () => {
       if (!comp.id_()) throw 'Choose a component from the list.';
-      return api('save_bom_line', { parent_id: it.id, component_id: comp.id_(), qty_per: dec(qty) });
+      return api('save_bom_line', { parent_id: it.id, component_id: comp.id_(), qty_per: dec(qty) }, lines);
     });
   },
 });
 const routing = perItem({
   title: 'Routings', area: 'production', one: 'operation', load: (id) => api('routing', { id }), empty: 'No operations. Work orders for this item then have no job cards.',
-  cols: () => [['seq', 'No.', 'num'], ['operation', 'Operation'], ['work_center', 'Work centre'], ['setup_min', 'Setup (min)', 'num'], ['run_min', 'Per piece (min)', 'num']], del: (l) => api('delete_routing_line', { id: l.id }),
-  edit: async (it, l) => {
+  cols: () => [['seq', 'No.', 'num'], ['operation', 'Operation'], ['work_center', 'Work centre'], ['setup_min', 'Setup (min)', 'num'], ['run_min', 'Per piece (min)', 'num']], del: (l) => api('delete_routing_line', { id: l.id }, l),
+  edit: async (it, l, lines) => {
     const wc = await api('options', { table: 'work_centers' });
     if (!wc.length) return toast('Create a work centre first.', true);
-    const next = l ? l.seq : Math.max(0, ...(await api('routing', { id: it.id })).map((x) => x.seq)) + 10;
+    const next = l ? l.seq : Math.max(0, ...lines.map((x) => x.seq)) + 10;
     const seq = num(next), op = text(l?.operation), c = select(wc.map((w) => [w.id, w.label]), l?.work_center_id), setup = num(l?.setup_min), run = num(l?.run_min);
     dialog(l ? 'Change operation' : `Add operation to ${it.code}`, fields(['Number', seq], ['Operation', op], ['Work centre', c], ['Setup time (minutes)', setup], ['Time per piece (minutes)', run]), 'Save', () =>
-      api('save_routing_line', { id: l?.id ?? 0, item_id: it.id, seq: Number(dec(seq)), operation: op.value, work_center_id: Number(c.value), setup_min: dec(setup), run_min: dec(run) }));
+      api('save_routing_line', { id: l?.id ?? 0, item_id: it.id, seq: Number(dec(seq)), operation: op.value, work_center_id: Number(c.value), setup_min: dec(setup), run_min: dec(run) }, lines));
   },
 });
 const plans = perItem({
   title: 'Inspection Plans', area: 'quality', one: 'check', load: (id) => api('quality_plan', { id }), empty: 'No checks defined. Inspections of this item then only need quantities.',
-  cols: () => [['name', 'Characteristic'], ['spec', 'Requirement'], ['lower', 'Min', 'num'], ['upper', 'Max', 'num'], ['method', 'Method']], del: (l) => api('delete_plan_line', { id: l.id }),
-  edit: (it, l) => {
+  cols: () => [['name', 'Characteristic'], ['spec', 'Requirement'], ['lower', 'Min', 'num'], ['upper', 'Max', 'num'], ['method', 'Method']], del: (l) => api('delete_plan_line', { id: l.id }, l),
+  edit: (it, l, lines) => {
     const name = text(l?.name), spec = text(l?.spec), lo = num(l?.lower ?? ''), hi = num(l?.upper ?? ''), method = text(l?.method);
     dialog(l ? 'Change check' : `Add check to ${it.code}`, h('div', {}, fields(['Characteristic', name], ['Requirement', spec], ['Lower limit', lo], ['Upper limit', hi], ['Method or gauge', method]), note('With a limit, the measured number decides pass or fail. Without limits, the inspector decides.')), 'Save', () =>
-      api('save_plan_line', { id: l?.id ?? 0, item_id: it.id, name: name.value, spec: spec.value, lower: optDec(lo), upper: optDec(hi), method: method.value }));
+      api('save_plan_line', { id: l?.id ?? 0, item_id: it.id, name: name.value, spec: spec.value, lower: optDec(lo), upper: optDec(hi), method: method.value }, lines));
   },
 });
 
@@ -122,7 +122,7 @@ async function issueDialog(w) {
   const extra = check(), remarks = text();
   dialog(`Issue material: ${w.wo_no}`, h('div', {}, grid(['Material', 'Still needed', 'In stock', 'Issue now', 'From lot'], mats.map((m) => h('tr', {}, h('td', {}, `${m.code} (${m.uom})`), h('td', { className: 'num' }, fmt(m.pending)), h('td', { className: 'num' }, fmt(m.on_hand)), h('td', {}, m.input), h('td', {}, m.lot)))),
     h('br'), fields(['Allow more than the bill of material (to replace scrap)', extra, true], ['Remarks', remarks, true])), 'Issue material', async () => {
-    await api('issue_materials', { id: w.id, allow_extra: extra.checked, remarks: remarks.value, lines: mats.map((m) => ({ material_id: m.id, qty: dec(m.input), lot: m.lot.lot() })) });
+    await api('issue_materials', { id: w.id, allow_extra: extra.checked, remarks: remarks.value, lines: mats.map((m) => ({ material_id: m.id, qty: dec(m.input), lot: m.lot.lot() })) }, mats[0]);
     toast('Material issued');
   }, true);
 }
@@ -133,7 +133,7 @@ async function returnDialog(w) {
   const lots = Object.entries(out).filter(([, q]) => q > 1e-9).map(([k, q]) => { const [item, lot] = JSON.parse(k); return { mat: mats.find((m) => m.item_id === item), lot, q }; });
   if (!lots.length) return toast('No material is out on this work order.', true);
   const s = select(lots.map((l, i) => [i, `${l.mat.code}, lot ${lotName(l.lot)}: ${fmt(l.q)} ${l.mat.uom} issued`])), qty = num();
-  dialog(`Return material: ${w.wo_no}`, fields(['Material and lot', s, true], ['Quantity back to stores', qty]), 'Return to stores', () => api('return_material', { id: w.id, material_id: lots[s.value].mat.id, lot: lots[s.value].lot, qty: dec(qty) }));
+  dialog(`Return material: ${w.wo_no}`, fields(['Material and lot', s, true], ['Quantity back to stores', qty]), 'Return to stores', () => api('return_material', { id: w.id, material_id: lots[s.value].mat.id, lot: lots[s.value].lot, qty: dec(qty) }, mats[0]));
 }
 function jobDialog(w, o) {
   const good = num(), scrap = num(), min = num(), who = text('', { placeholder: 'Blank: you' }), remarks = text();
@@ -155,11 +155,11 @@ const workOrders = listScreen({
     { label: 'Report output', area: 'production', when: running, run: (w) => {
       const good = num(), scrap = num(), remarks = text();
       dialog(`Report output: ${w.wo_no}`, h('div', {}, note(`Planned ${fmt(w.qty)}, good so far ${fmt(w.produced_qty)}, scrap ${fmt(w.total_scrap)}. Good pieces go into lot ${w.out_lot}.`), fields(['Good quantity', good], ['Scrap not already logged on job cards', scrap], ['Remarks', remarks, true])), 'Post output', async () => {
-        toast(`${w.wo_no}: ${await api('report_production', { id: w.id, good: dec(good), scrap: dec(scrap), remarks: remarks.value })}`);
+        toast(`${w.wo_no}: ${await api('report_production', { id: w.id, good: dec(good), scrap: dec(scrap), remarks: remarks.value }, w)}`);
       });
     } }, { label: 'Print job card', open: true, run: printJobCard },
-    { label: 'Close early', area: 'production', when: (w) => w.status === 'In progress', run: (w) => ask('Close work order', `Close ${w.wo_no} with ${fmt(w.produced_qty)} of ${fmt(w.qty)} made? Return unused material first: whatever is still on the shop floor is written off as a loss.`, 'Close work order', () => api('close_wo', { id: w.id })) },
-    { label: 'Cancel', area: 'production', when: (w) => w.status === 'Open', run: (w) => ask('Cancel work order', `Cancel ${w.wo_no}?`, 'Cancel work order', () => api('cancel_wo', { id: w.id })) }],
+    { label: 'Close early', area: 'production', when: (w) => w.status === 'In progress', run: (w) => ask('Close work order', `Close ${w.wo_no} with ${fmt(w.produced_qty)} of ${fmt(w.qty)} made? Return unused material first: whatever is still on the shop floor is written off as a loss.`, 'Close work order', () => api('close_wo', { id: w.id }, w)) },
+    { label: 'Cancel', area: 'production', when: (w) => w.status === 'Open', run: (w) => ask('Cancel work order', `Cancel ${w.wo_no}?`, 'Cancel work order', () => api('cancel_wo', { id: w.id }, w)) }],
 });
 
 // ---------- inspections ----------
@@ -175,7 +175,7 @@ async function inspectDialog(q) {
   bad.oninput = () => { const n = Number(q.qty) - Number(dec(bad)); if (n >= 0) ok.value = String(Math.round(n * 1e6) / 1e6); };
   dialog(`${q.doc_no}: ${q.code}, lot ${lotName(q.lot_no)}`, h('div', {}, plan.length ? grid(['Characteristic', 'Requirement', 'Min', 'Max', 'Method', 'Result', ''], plan.map((p) => h('tr', {}, h('td', {}, p.name), h('td', {}, p.spec), h('td', { className: 'num' }, p.lower == null ? '' : fmt(p.lower)), h('td', { className: 'num' }, p.upper == null ? '' : fmt(p.upper)), h('td', {}, p.method), h('td', {}, p.v), h('td', {}, p.pass)))) : note('No inspection plan for this item, so only quantities are recorded.'),
     h('br'), fields([`Accepted (${q.uom})`, ok], [`Rejected (${q.uom})`, bad], ['Remarks, or the reason for a rejection or concession', remarks, true])), 'Complete inspection', async () => {
-    const st = await api('complete_inspection', { id: q.id, accepted: dec(ok), rejected: dec(bad), remarks: remarks.value, results: plan.map((p) => ({ name: p.name, value: p.v.value, ok: p.limits || p.pass.value === '1' })) });
+    const st = await api('complete_inspection', { id: q.id, accepted: dec(ok), rejected: dec(bad), remarks: remarks.value, results: plan.map((p) => ({ name: p.name, value: p.v.value, ok: p.limits || p.pass.value === '1' })) }, q);
     toast(`${q.doc_no}: ${st}`);
   }, true);
 }

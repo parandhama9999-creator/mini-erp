@@ -1,5 +1,5 @@
 [workspace]
-members = ["erp-core", "erp-app"]
+members = ["erp-core", "erp-net", "erp-app"]
 resolver = "2"
 
 [profile.release]

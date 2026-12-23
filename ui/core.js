@@ -1,21 +1,47 @@
 // Shared helpers: API calls, DOM building, tables and dialogs.
 // All business rules live in Rust; the screens only show data and send commands.
-const tauri = window.__TAURI__;
+export const tauri = window.__TAURI__;
 
-// Filled in by app.js: who is signed in, and how to redraw or change screens.
-export const app = { me: {}, show() {}, go() {}, start() {} };
+// Filled in by app.js: who is signed in, which PC has the data, and how to redraw or change screens.
+export const app = { me: {}, net: {}, show() {}, go() {}, start() {}, signedOut() {}, pulse() {} };
 export const sel = {};      // selected row id per screen, kept across refreshes
 export const searches = {}; // search text per screen
 const filters = {}, sorts = {}, openTab = {};
 
-export async function api(cmd, args = {}) {
+// Every answer comes with the number of the newest change it includes, and each record in it remembers that number.
+// A command that changes a record sends it back as `seen`. If someone else has changed the record since, the command is refused.
+const SEEN = Symbol('seen');
+const stamp = (v, seen) => {
+  if (v && typeof v === 'object') { v[SEEN] = seen; Object.values(v).forEach((x) => stamp(x, seen)); }
+  return v;
+};
+export const seenOf = (v) => v[SEEN] ?? v[0]?.[SEEN] ?? live.latest;
+// `latest`: the newest change that any answer has reported. `lost`: why there is no connection to the main PC.
+export const live = { latest: 0, lost: '' };
+function connection(lost) {
+  if (lost && !live.lost) setTimeout(app.pulse, 5000);
+  live.lost = lost;
+  $('lost').textContent = lost && `${lost}${app.me.user ? ' What you have typed is still here.' : ''} Mini ERP keeps trying.`;
+}
+
+async function invoke(cmd, args) {
+  if (tauri) return tauri.core.invoke('call', { cmd, args });
+  const r = await fetch('/api/' + cmd, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(args) });
+  const answer = await r.json();
+  if (!r.ok) throw answer;
+  return answer;
+}
+// `was`: what the user saw of the record that the command changes.
+export async function api(cmd, args = {}, was) {
   try {
-    if (tauri) return await tauri.core.invoke('call', { cmd, args });
-    const r = await fetch('/api/' + cmd, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(args) });
-    if (!r.ok) throw await r.text();
-    return await r.json();
+    const { value, seen } = await invoke(cmd, was ? { ...args, seen: was[SEEN] ?? 0 } : args);
+    if (seen) { live.latest = Math.max(live.latest, seen); connection(''); }
+    return stamp(value, seen);
   } catch (e) {
-    if (String(e) === 'Please sign in.') app.start();
+    if (e.lost) { connection(e.lost); throw `${e.lost} ${e.saving}`.trim(); }
+    connection(''); // it did answer
+    if (e.check) { dialog('Check your last change', h('p', {}, e.check), null); throw e.check; }
+    if (e === 'Please sign in.') app.signedOut();
     throw e;
   }
 }
@@ -160,13 +186,13 @@ export function dialog(title, body, okLabel, save, wide = false) {
     try {
       const after = await save();
       if (toasts === before && typeof after !== 'function') toast('Done');
-      d.close(); d.remove();
+      d.onclose = null; d.close(); d.remove();
       await app.show();
       if (typeof after === 'function') after();
     } catch (x) { err.textContent = String(x); } finally { ok.disabled = false; }
   };
   d.append(form);
-  d.onclose = () => d.remove();
+  d.onclose = () => { d.remove(); app.pulse(); }; // shows what others changed while it was open
   document.body.append(d);
   d.showModal();
   return d;
@@ -196,9 +222,18 @@ export function tabs(key, pages) {
     const page = await (typeof pages[n] === 'function' ? pages[n]() : pages[n]);
     if (openTab[key] === n) box.replaceChildren(...[page].flat().filter(Boolean));
   });
-  open(names.includes(openTab[key]) ? openTab[key] : names[0]);
-  return h('div', {}, bar, box);
+  const ready = open(names.includes(openTab[key]) ? openTab[key] : names[0]);
+  return Object.assign(h('div', {}, bar, box), { ready });
 }
+
+// Replace what a box shows, but leave its tables where the user has scrolled them.
+function renew(box, ...kids) {
+  const at = [...box.querySelectorAll('.tbl')].map((t) => t.scrollTop);
+  box.replaceChildren(...kids);
+  box.querySelectorAll('.tbl').forEach((t, i) => (t.scrollTop = at[i] ?? 0));
+}
+// A screen may set `root.refresh`, which shows what others have changed without disturbing the user,
+// and `root.drawn`, the newest change that it shows. app.js calls it when there is something newer.
 
 // Search, filter, sort, export, select a row, act on it.
 // o: { title, hint, load(search), cols, filter (column), local (filter in the browser), actions, detail(row), mark(row), empty }
@@ -209,34 +244,40 @@ export function listScreen(o) {
     let rows = [], shown = [], row = null, timer;
     const acts = (o.actions ?? []).filter((a) => !a.area || can(a.area)).map((a) => Object.assign(btn(a.label, guard(() => a.run(row)), a.primary ? 'primary' : ''), { a }));
     const sync = () => acts.forEach((b) => (b.disabled = !b.a.free && !(row && (b.a.when?.(row) ?? true))));
-    const pick = guard(async (r) => {
+    const pick = guard(async (r, quiet) => {
       row = r; sel[t] = r.id; sync();
       const d = await o.detail?.(r);
-      if (row === r && d) detail.replaceChildren(...[d].flat().filter(Boolean));
+      await d?.ready;
+      if (row === r && d) (quiet ? renew : (box, ...kids) => box.replaceChildren(...kids))(detail, ...[d].flat().filter(Boolean));
     });
     const which = h('select', { ariaLabel: 'Filter', onchange: () => { filters[t] = which.value; draw(); } });
-    const draw = () => {
+    const draw = (quiet) => {
       const text = (searches[t] ?? '').toLowerCase();
       shown = rows.filter((r) => (!o.filter || !filters[t] || r[o.filter] === filters[t]) && (!o.local || Object.values(r).some((v) => String(v ?? '').toLowerCase().includes(text))));
-      list.replaceChildren(table(o.cols, shown, { id: t, selected: sel[t], mark: o.mark, empty: o.empty ?? 'Nothing found.', cls: o.detail ? '' : 'tall',
-        onSelect: pick, onOpen: (r) => { const b = acts.find((b) => b.a.open); if (b && !b.disabled) b.click(); } }));
+      const tbl = table(o.cols, shown, { id: t, selected: sel[t], mark: o.mark, empty: o.empty ?? 'Nothing found.', cls: o.detail ? '' : 'tall',
+        onSelect: (r) => pick(r), onOpen: (r) => { const b = acts.find((b) => b.a.open); if (b && !b.disabled) b.click(); } });
+      quiet ? renew(list, tbl) : list.replaceChildren(tbl);
       count.textContent = `${shown.length}${rows.length >= 500 ? '+' : ''} ${shown.length === 1 ? 'entry' : 'entries'}`;
     };
-    const load = async () => {
+    const load = async (quiet) => {
       rows = await o.load(searches[t] ?? '');
+      root.drawn = seenOf(rows);
+      const inList = list.contains(document.activeElement);
       if (o.filter) {
         const all = [...new Set(rows.map((r) => r[o.filter]).filter(Boolean))];
         if (filters[t] && !all.includes(filters[t])) all.push(filters[t]);
         which.replaceChildren(h('option', { value: '' }, 'Show all'), ...all.map((v) => h('option', { value: v }, v)));
         which.value = filters[t] ?? '';
       }
-      draw();
-      row = null; detail.replaceChildren(); sync();
+      draw(quiet);
+      if (inList) list.querySelector('.sel')?.focus({ preventScroll: true });
       const keep = rows.find((r) => r.id === sel[t]);
-      if (keep) await pick(keep);
+      if (keep) return pick(keep, quiet);
+      row = null; detail.replaceChildren(); sync();
     };
+    root.refresh = () => load(true);
     const box = h('input', { type: 'search', placeholder: o.hint ?? 'Search', ariaLabel: 'Search this list', value: searches[t] ?? '',
-      oninput: () => { searches[t] = box.value; clearTimeout(timer); timer = setTimeout(guard(load), 150); } });
+      oninput: () => { searches[t] = box.value; clearTimeout(timer); timer = setTimeout(guard(() => load()), 150); } });
     root.append(h('div', { className: 'bar' }, box, o.filter ? which : null, count, btn('Export', () => exportCsv(t, o.cols, sorted(t, o.cols, shown)))),
       acts.length ? h('div', { className: 'bar acts' }, acts) : '', list, detail);
     await load();
@@ -244,26 +285,35 @@ export function listScreen(o) {
 }
 
 // Items on the left, the lines that belong to the selected item on the right.
-// o: { title, area, cols(item), load(id), edit(item, line), del(line), one, flag(items) -> Set of ids, empty }
+// o: { title, area, cols(item), load(id), edit(item, line, all lines), del(line), one, flag(items) -> Set of ids, empty }
 export function perItem(o) {
   return async (root) => {
-    const items = await api('list_items'), has = o.flag ? new Set(await o.flag()) : null, left = h('div'), right = h('div');
-    const open = guard(async (it) => {
+    const left = h('div'), right = h('div');
+    let items = [], has = null;
+    const open = guard(async (it, quiet) => {
       sel[o.title] = it.id;
       const lines = await o.load(it.id), write = can(o.area);
-      right.replaceChildren(h('div', { className: 'bar' }, h('b', {}, `${it.code}: ${it.name}`), write ? btn(`Add ${o.one}`, guard(() => o.edit(it, null)), 'primary') : null),
-        table([...o.cols(it), ...(write ? [['', '', (l) => h('span', { className: 'rowbtns' }, btn('Edit', guard(() => o.edit(it, l))), btn('Remove', () => ask(`Remove ${o.one}`, `Remove ${l.code ?? l.operation ?? l.name} from ${it.code}?`, 'Remove', () => o.del(l))))]] : [])],
+      if (sel[o.title] !== it.id) return; // another item was chosen meanwhile
+      (quiet ? renew : (box, ...kids) => box.replaceChildren(...kids))(right, h('div', { className: 'bar' }, h('b', {}, `${it.code}: ${it.name}`), write ? btn(`Add ${o.one}`, guard(() => o.edit(it, null, lines)), 'primary') : null),
+        table([...o.cols(it), ...(write ? [['', '', (l) => h('span', { className: 'rowbtns' }, btn('Edit', guard(() => o.edit(it, l, lines))), btn('Remove', () => ask(`Remove ${o.one}`, `Remove ${l.code ?? l.operation ?? l.name} from ${it.code}?`, 'Remove', () => o.del(l))))]] : [])],
           lines, { empty: o.empty, cls: 'tall' }));
     });
     const draw = () => {
       const q = (searches[o.title] ?? '').toLowerCase();
-      left.replaceChildren(table([['code', 'Item'], ['name', 'Description'], ...(has ? [['', 'Set up', (r) => (has.has(r.id) ? 'Yes' : '')]] : [])],
-        items.filter((i) => (i.code + ' ' + i.name).toLowerCase().includes(q)), { id: o.title, onSelect: open, selected: sel[o.title], cls: 'tall' }));
+      renew(left, table([['code', 'Item'], ['name', 'Description'], ...(has ? [['', 'Set up', (r) => (has.has(r.id) ? 'Yes' : '')]] : [])],
+        items.filter((i) => (i.code + ' ' + i.name).toLowerCase().includes(q)), { id: o.title, onSelect: (it) => open(it), selected: sel[o.title], cls: 'tall' }));
     };
-    draw();
+    const load = async (quiet) => {
+      items = await api('list_items');
+      root.drawn = seenOf(items);
+      if (o.flag) has = new Set(await o.flag());
+      draw();
+      const keep = items.find((i) => i.id === sel[o.title]);
+      if (keep) await open(keep, quiet); else right.replaceChildren(note('Select an item on the left.'));
+    };
+    root.refresh = () => load(true);
     root.append(h('div', { className: 'split' }, h('div', {}, h('div', { className: 'bar' }, h('input', { type: 'search', placeholder: 'Find an item', ariaLabel: 'Find an item', value: searches[o.title] ?? '',
       oninput: (e) => { searches[o.title] = e.target.value; draw(); } })), left), right));
-    const keep = items.find((i) => i.id === sel[o.title]);
-    if (keep) await open(keep); else right.append(note('Select an item on the left.'));
+    await load();
   };
 }

@@ -13,6 +13,9 @@ pub struct User {
     pub username: String,
     pub full_name: String,
     pub role: String,
+    /// Changes with every new password, which ends sign-ins made with the old one.
+    #[serde(skip)]
+    salt: Vec<u8>,
 }
 
 /// (role, areas it may change). Admin may change everything.
@@ -95,28 +98,40 @@ impl Db {
         Ok(())
     }
 
+    /// The user as they are now, or None if they were disabled or have a new password since signing in.
+    pub(crate) fn still_valid(&self, u: &User) -> Result<Option<User>> {
+        optional(self.conn.query_row("SELECT username, full_name, role FROM users WHERE id=?1 AND salt=?2 AND active=1", params![u.id, u.salt], |r| {
+            Ok(User { id: u.id, username: r.get(0)?, full_name: r.get(1)?, role: r.get(2)?, salt: u.salt.clone() })
+        }))
+    }
+
     pub fn login(&self, username: &str, password: &str) -> Result<User> {
         let found = optional(self.conn.query_row(
             "SELECT id, username, full_name, role, salt, hash FROM users WHERE username=?1 AND active=1",
             [username.trim()],
             |r| {
-                let user = User { id: r.get(0)?, username: r.get(1)?, full_name: r.get(2)?, role: r.get(3)? };
-                Ok((user, r.get::<_, Vec<u8>>(4)?, r.get::<_, Vec<u8>>(5)?))
+                let user = User { id: r.get(0)?, username: r.get(1)?, full_name: r.get(2)?, role: r.get(3)?, salt: r.get(4)? };
+                Ok((user, r.get::<_, Vec<u8>>(5)?))
             },
         ))?;
         // Hash even for unknown names, so timing does not reveal which exist.
-        let (salt, want) = found.as_ref().map_or((vec![0; 16], vec![0; 32]), |f| (f.1.clone(), f.2.clone()));
+        let (salt, want) = found.as_ref().map_or((vec![0; 16], vec![0; 32]), |f| (f.0.salt.clone(), f.1.clone()));
         let got = hash(password, &salt)?;
         let same = got.iter().zip(&want).fold(0, |acc, (a, b)| acc | (a ^ b)) == 0;
         match found {
-            Some((user, _, _)) if same => Ok(user),
+            Some((user, _)) if same => Ok(user),
             _ => rule("Wrong user name or password."),
         }
     }
 
-    pub fn change_password(&mut self, user: &User, old: &str, new: &str) -> Result<()> {
+    /// Returns the user signed in with the new password.
+    pub fn change_password(&mut self, user: &User, old: &str, new: &str) -> Result<User> {
         self.login(&user.username, old).map_err(|_| Error::Rule("The current password is wrong.".into()))?;
-        self.save_user(user.id, &user.username, &user.full_name, &user.role, true, new).and_then(|_| if new.is_empty() { rule("Enter a new password.") } else { Ok(()) })
+        if new.is_empty() {
+            return rule("Enter a new password.");
+        }
+        self.save_user(user.id, &user.username, &user.full_name, &user.role, true, new)?;
+        self.login(&user.username, new)
     }
 
     pub(crate) fn audit(&self, username: &str, action: &str, detail: &str) -> Result<()> {

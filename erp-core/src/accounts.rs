@@ -5,7 +5,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{doc_date, friendly, from_db, money, next_no, positive, rows, rule, to_db, Db, PartyKind, Result};
+use crate::{doc_date, friendly, from_db, money, next_no, optional, positive, rows, rule, to_db, Db, PartyKind, Result};
 
 /// Account codes used by automatic postings.
 pub mod ac {
@@ -117,13 +117,18 @@ impl Db {
         )
     }
 
-    pub fn save_account(&mut self, code: i64, name: &str, kind: &str) -> Result<()> {
+    /// Add an account (`new`), or rename the one with this code.
+    pub fn save_account(&mut self, code: i64, name: &str, kind: &str, new: bool) -> Result<()> {
         let name = name.trim();
         if !(1000..=99999).contains(&code) || name.is_empty() {
             return rule("Enter an account code from 1000 to 99999 and a name.");
         }
         if !["Asset", "Liability", "Equity", "Income", "Expense"].contains(&kind) {
             return rule("Choose the account type.");
+        }
+        let there: Option<String> = optional(self.conn.query_row("SELECT name FROM accounts WHERE id=?1", [code], |r| r.get(0)))?;
+        if let (true, Some(there)) = (new, there) {
+            return rule(format!("Code {code} is already used for \"{there}\"."));
         }
         self.conn
             .execute(

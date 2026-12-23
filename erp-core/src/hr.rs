@@ -5,7 +5,7 @@ use rust_decimal::Decimal;
 use serde_json::{json, Value};
 
 use crate::accounts::{ac, post};
-use crate::{doc_date, from_db, money, rows, rule, to_db, today, Db, Result};
+use crate::{doc_date, from_db, money, optional, rows, rule, to_db, today, Db, Result};
 
 impl Db {
     fn month_days(&self, month: &str) -> Result<i64> {
@@ -28,8 +28,8 @@ impl Db {
         Ok(json!({ "days": days, "rows": people }))
     }
 
-    /// Mark one day: P present, A absent, H half day, L paid leave, blank clears.
-    pub fn mark_attendance(&mut self, employee_id: i64, day: &str, status: &str) -> Result<()> {
+    /// Mark one day: P present, A absent, H half day, L paid leave, blank clears. `was` is the mark the user saw.
+    pub fn mark_attendance(&mut self, employee_id: i64, day: &str, status: &str, was: &str) -> Result<()> {
         if day.trim().is_empty() {
             return rule("Choose the day.");
         }
@@ -38,6 +38,10 @@ impl Db {
             "SELECT EXISTS(SELECT 1 FROM payslips WHERE employee_id=?1 AND month=substr(?2,1,7))", params![employee_id, day], |r| r.get(0))?;
         if paid {
             return rule("Payroll for this month is already posted.");
+        }
+        let now: Option<String> = optional(self.conn.query_row("SELECT status FROM attendance WHERE employee_id=?1 AND day=?2", params![employee_id, day], |r| r.get(0)))?;
+        if now.unwrap_or_default() != was {
+            return rule("Someone else has just marked this day. The marks are shown again as they are now.");
         }
         if status.is_empty() {
             self.conn.execute("DELETE FROM attendance WHERE employee_id=?1 AND day=?2", params![employee_id, day])?;
