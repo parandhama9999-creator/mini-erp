@@ -108,6 +108,29 @@ fn allocate_to(conn: &Connection, payment_id: i64, allocations: &[Allocation]) -
     Ok(())
 }
 
+/// A note against a paid invoice leaves too much matched to it. That part goes back on
+/// account, latest payment first, so that it can be matched to another invoice.
+pub(crate) fn unmatch_excess(conn: &Connection, party_id: i64) -> Result<()> {
+    let mut st = conn.prepare(
+        "SELECT a.id, a.amount, a.invoice_id, -i.balance FROM allocations a JOIN invoice_balance i ON i.id=a.invoice_id
+         WHERE i.party_id=?1 AND i.balance<0 ORDER BY a.invoice_id, a.id DESC",
+    )?;
+    let matched: Vec<[i64; 4]> = st.query_map([party_id], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))?.collect::<rusqlite::Result<_>>()?;
+    let (mut invoice, mut excess) = (0, 0);
+    for [id, amount, invoice_id, over] in matched {
+        if invoice != invoice_id {
+            (invoice, excess) = (invoice_id, over);
+        }
+        if excess >= amount {
+            conn.execute("DELETE FROM allocations WHERE id=?1", [id])?;
+        } else if excess > 0 {
+            conn.execute("UPDATE allocations SET amount=amount-?1 WHERE id=?2", [excess, id])?;
+        }
+        excess -= amount;
+    }
+    Ok(())
+}
+
 impl Db {
     pub fn list_accounts(&self) -> Result<Vec<Value>> {
         rows(
@@ -214,6 +237,7 @@ impl Db {
         let id = tx.last_insert_rowid();
         post(&tx, &date, label, &no, reference.trim(), &[(account_id, None, amount * sign), (control, Some(party_id), -amount * sign)])?;
         allocate_to(&tx, id, allocations)?;
+        unmatch_excess(&tx, party_id)?; // older versions left it on the invoice
         tx.commit()?;
         Ok(no)
     }
