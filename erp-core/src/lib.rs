@@ -287,10 +287,11 @@ impl Db {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
         let user = Arc::new(Mutex::new("system".to_string()));
         clock::register(&conn, user.clone())?;
+        // Before anything that writes: this refuses data from a newer version.
         let upgraded = schema::migrate(&conn)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
         edit_log::protect(&conn, upgraded)?;
         Ok(Self { conn, user })
     }

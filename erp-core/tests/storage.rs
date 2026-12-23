@@ -62,9 +62,12 @@ fn a_data_file_that_does_not_open_is_explained() {
     drop(Db::open_or_explain(&file).expect("opens once the cause is gone, as \"Try again\" promises"));
 
     let other = rusqlite::Connection::open(&file).unwrap();
+    other.pragma_update(None, "journal_mode", "DELETE").unwrap(); // as in a backup copy
     other.pragma_update(None, "user_version", 99).unwrap();
     drop(other);
-    assert!(why("newer").contains("newer version"), "an older program must not touch newer data");
+    let newer = std::fs::read(&file).unwrap();
+    assert!(why("newer").contains("newer version"));
+    assert_eq!(std::fs::read(&file).unwrap(), newer, "an older program must not touch newer data");
 
     for (case, bad) in [("other content", "this is not a database ".repeat(400).into_bytes()), ("cut short", good[..good.len() / 3].to_vec())] {
         std::fs::write(&file, &bad).unwrap();
