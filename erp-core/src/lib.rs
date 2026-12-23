@@ -154,14 +154,13 @@ pub(crate) fn next_no(conn: &Connection, kind: &str, table: &str, col: &str, dat
     let (year, month) = (date[..4].parse::<i32>().unwrap_or(2000), &date[5..7]);
     let start = if month < "04" { year - 1 } else { year };
     let prefix = format!("{kind}-{:02}-{:02}-", start % 100, (start + 1) % 100);
-    let last = optional(conn.query_row(
-        // Length first, so 10000 sorts after 9999.
-        &format!("SELECT {col} FROM {table} WHERE {col} LIKE ?1 ORDER BY LENGTH({col}) DESC, {col} DESC LIMIT 1"),
-        [format!("{prefix}%")],
-        |r| r.get::<_, String>(0),
-    ))?;
-    let n = last.and_then(|s| s.rsplit('-').next().and_then(|t| t.parse::<u32>().ok())).unwrap_or(0) + 1;
-    Ok(format!("{prefix}{n:04}"))
+    let last: Option<i64> = conn.query_row(
+        // Codes may also be typed by hand. One like LD-26-27-0001-B is not part of the series.
+        &format!("SELECT MAX(CAST(SUBSTR({col},?2) AS INTEGER)) FROM {table} WHERE {col} LIKE ?1 AND LENGTH({col})<?2+9 AND SUBSTR({col},?2) NOT GLOB '*[^0-9]*'"),
+        rusqlite::params![format!("{prefix}%"), prefix.len() as i64 + 1],
+        |r| r.get(0),
+    )?;
+    Ok(format!("{prefix}{:04}", last.unwrap_or(0) + 1))
 }
 
 /// Run a query and return its rows as JSON objects.

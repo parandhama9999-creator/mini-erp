@@ -35,7 +35,27 @@ fn numbers_run_by_financial_year() {
     let got: Vec<String> = ["2026-03-31", "2026-04-01", "2026-12-31", "2027-01-01", "2027-03-31"].iter().map(|on| sell(&mut db, &ids, ids.local, on)).collect();
     assert_eq!(got, ["SI-25-26-0001", "SI-26-27-0001", "SI-26-27-0002", "SI-26-27-0003", "SI-26-27-0004"]);
     assert!(got.iter().all(|n| n.len() <= 16));
+
+    // An invoice dated ahead is cancelled on its own date, not before it.
+    sell(&mut db, &ids, ids.local, "2999-01-31");
+    let (id, before) = (db.list_invoices("sales", "").unwrap()[0]["id"].as_i64().unwrap(), balance(&db, 1100));
+    db.cancel_invoice(id).unwrap();
+    assert_eq!(balance(&db, 1100), before);
     books_ok(&db);
+}
+
+#[test]
+fn typed_codes_do_not_stop_the_numbering() {
+    let (mut db, _) = setup();
+    let mut save = |v: Value| db.save_register("assets", 0, v.as_object().unwrap());
+    save(json!({ "name": "Header", "status": "In use" })).unwrap();
+    let first = db.register_rows("assets", "").unwrap()[0]["code"].as_str().unwrap().to_string();
+    let series = first.strip_suffix("0001").unwrap();
+    for code in [format!("{first}-B"), format!("{series}0009"), format!("{series}SPARE")] {
+        db.save_register("assets", 0, json!({ "code": code, "name": "Typed", "status": "In use" }).as_object().unwrap()).unwrap();
+    }
+    db.save_register("assets", 0, json!({ "name": "Lathe", "status": "In use" }).as_object().unwrap()).unwrap();
+    assert_eq!(db.register_rows("assets", "Lathe").unwrap()[0]["code"], format!("{series}0010"));
 }
 
 #[test]

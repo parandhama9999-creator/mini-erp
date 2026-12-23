@@ -95,6 +95,13 @@ impl Db {
         Ok(())
     }
 
+    /// The user as saved now; None if they may no longer sign in.
+    pub(crate) fn active_user(&self, id: i64) -> Result<Option<User>> {
+        optional(self.conn.query_row("SELECT id, username, full_name, role FROM users WHERE id=?1 AND active=1", [id], |r| {
+            Ok(User { id: r.get(0)?, username: r.get(1)?, full_name: r.get(2)?, role: r.get(3)? })
+        }))
+    }
+
     pub fn login(&self, username: &str, password: &str) -> Result<User> {
         let found = optional(self.conn.query_row(
             "SELECT id, username, full_name, role, salt, hash FROM users WHERE username=?1 AND active=1",
@@ -115,8 +122,11 @@ impl Db {
     }
 
     pub fn change_password(&mut self, user: &User, old: &str, new: &str) -> Result<()> {
-        self.login(&user.username, old).map_err(|_| Error::Rule("The current password is wrong.".into()))?;
-        self.save_user(user.id, &user.username, &user.full_name, &user.role, true, new).and_then(|_| if new.is_empty() { rule("Enter a new password.") } else { Ok(()) })
+        let now = self.login(&user.username, old).map_err(|_| Error::Rule("The current password is wrong.".into()))?;
+        if new.is_empty() {
+            return rule("Enter a new password.");
+        }
+        self.save_user(now.id, &now.username, &now.full_name, &now.role, true, new)
     }
 
     pub(crate) fn audit(&self, username: &str, action: &str, detail: &str) -> Result<()> {

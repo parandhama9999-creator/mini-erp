@@ -5,7 +5,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{doc_date, friendly, from_db, money, next_no, positive, rows, rule, to_db, Db, PartyKind, Result};
+use crate::{doc_date, friendly, from_db, money, next_no, optional, positive, rows, rule, to_db, Db, PartyKind, Result};
 
 /// Account codes used by automatic postings.
 pub mod ac {
@@ -52,12 +52,14 @@ pub(crate) fn post(conn: &Connection, date: &str, kind: &str, ref_no: &str, narr
 }
 
 /// Cancel a voucher by posting its mirror image; the original stays visible.
+/// Dated today, but never before the original, or the books would be wrong in between.
 pub(crate) fn reverse(conn: &Connection, voucher_id: i64, ref_no: &str, why: &str) -> Result<()> {
     let mut st = conn.prepare("SELECT account_id, party_id, -amount FROM voucher_lines WHERE voucher_id=?1")?;
     let entries: Vec<Entry> = st
         .query_map([voucher_id], |r| Ok((r.get(0)?, r.get(1)?, from_db(r.get(2)?))))?
         .collect::<rusqlite::Result<_>>()?;
-    post(conn, &crate::today(conn)?, "Reversal", ref_no, why, &entries)?;
+    let day: String = conn.query_row("SELECT MAX(doc_date, date(now_local())) FROM vouchers WHERE id=?1", [voucher_id], |r| r.get(0))?;
+    post(conn, &day, "Reversal", ref_no, why, &entries)?;
     Ok(())
 }
 
@@ -87,7 +89,7 @@ fn allocate_to(conn: &Connection, payment_id: i64, allocations: &[Allocation]) -
     let mut free = from_db(free);
     let want = if kind == "RC" { "SI" } else { "PI" };
     for a in allocations.iter().filter(|a| !a.amount.is_zero()) {
-        let amount = money(positive(a.amount, "Allocated amount")?);
+        let amount = positive(money(a.amount), "Allocated amount")?;
         let (doc, ikind, iparty, balance): (String, String, i64, i64) = conn.query_row(
             "SELECT doc_no, kind, party_id, balance FROM invoice_balance WHERE id=?1",
             [a.invoice_id],
@@ -140,13 +142,18 @@ impl Db {
         )
     }
 
-    pub fn save_account(&mut self, code: i64, name: &str, kind: &str) -> Result<()> {
+    /// Open an account (`new`) or rename one.
+    pub fn save_account(&mut self, new: bool, code: i64, name: &str, kind: &str) -> Result<()> {
         let name = name.trim();
         if !(1000..=99999).contains(&code) || name.is_empty() {
             return rule("Enter an account code from 1000 to 99999 and a name.");
         }
         if !["Asset", "Liability", "Equity", "Income", "Expense"].contains(&kind) {
             return rule("Choose the account type.");
+        }
+        let used: Option<String> = optional(self.conn.query_row("SELECT name FROM accounts WHERE id=?1", [code], |r| r.get(0)))?;
+        if let Some(used) = used.filter(|_| new) {
+            return rule(format!("Account {code} already exists: {used}."));
         }
         self.conn
             .execute(
@@ -214,7 +221,7 @@ impl Db {
     /// to an invoice stays on account as an advance.
     #[allow(clippy::too_many_arguments)]
     pub fn save_payment(&mut self, party: PartyKind, party_id: i64, date: &str, account_id: i64, amount: Decimal, reference: &str, remarks: &str, allocations: &[Allocation]) -> Result<String> {
-        let amount = money(positive(amount, "Amount")?);
+        let amount = positive(money(amount), "Amount")?;
         let ok: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM parties WHERE id=?1 AND kind=?2)", params![party_id, party.code()], |r| r.get(0))?;
         if !ok {
             return rule(format!("Select a {}.", party.label().to_lowercase()));

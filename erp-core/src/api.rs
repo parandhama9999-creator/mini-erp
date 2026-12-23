@@ -142,6 +142,11 @@ impl App {
         if cmd == "save_settings" {
             self.back_up_daily(); // tries a newly chosen backup folder at once
         }
+        if cmd == "save_user" && arg::<i64>(a, "id")? == user.id {
+            // They changed their own name, role or right to sign in, which counts at once.
+            self.user = self.db.active_user(user.id)?;
+            self.db.act_as(self.user.as_ref().map_or(&user.username, |u| &u.username));
+        }
         if write {
             let mut shown = a.clone();
             if let Some(o) = shown.as_object_mut() {
@@ -281,7 +286,7 @@ fn run(db: &mut Db, user: &User, cmd: &str, a: &Value) -> Result<Value> {
         }
         "cancel_invoice" => json(db.cancel_invoice(id()?)?),
         "list_accounts" => json(db.list_accounts()?),
-        "save_account" => json(db.save_account(arg(a, "code")?, &text("name")?, &text("kind")?)?),
+        "save_account" => json(db.save_account(arg::<Option<bool>>(a, "new")?.unwrap_or(false), arg(a, "code")?, &text("name")?, &text("kind")?)?),
         "list_vouchers" => json(db.list_vouchers(&text("search")?, &text("kind")?)?),
         "voucher_lines" => json(db.voucher_lines(id()?)?),
         "save_journal" => {
