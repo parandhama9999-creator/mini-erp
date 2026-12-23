@@ -119,7 +119,7 @@ impl Client {
         Err(Fault::Lost { lost: why, saving })
     }
 
-    fn unreachable(&self) -> String {
+    pub fn unreachable(&self) -> String {
         format!("Cannot reach the main PC ({}).", if self.name.is_empty() { &self.address } else { &self.name })
     }
 

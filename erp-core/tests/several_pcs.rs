@@ -229,3 +229,14 @@ fn a_change_of_rights_counts_at_once_everywhere() {
     refused(far.call("share", &json!({ "on": false })), "on the main PC itself");
     refused(far.call("share_status", &json!({})), "on the main PC itself");
 }
+
+#[test]
+fn a_failed_sign_in_cannot_fill_the_log() {
+    let (mut main, _) = office(&[]);
+    let mut stranger = main.on_pc("PC-X");
+    refused(stranger.call("login", &json!({ "username": "Ω".repeat(1_000_000), "password": "x" })), "Wrong user name or password.");
+    refused(stranger.call("login", &json!({ "username": "nobody", "password": "x" })), "Wrong user name or password.");
+    let log = main.call("audit_log", &json!({ "search": "login failed" })).unwrap();
+    assert_eq!((log.as_array().unwrap().len(), &log[0]["username"], &log[0]["detail"]), (2, &json!("nobody"), &json!("PC-X")));
+    assert!(log.to_string().len() < 1000, "{} bytes", log.to_string().len());
+}

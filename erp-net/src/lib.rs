@@ -216,7 +216,10 @@ impl Desk {
         };
         let code = Code::parse(code).ok_or_else(|| Fault::Said("The code has 24 letters and digits. Check that none is missing.".into()))?;
         let mut main = Client::new(address, code);
-        main.connect()?;
+        main.connect().map_err(|why| {
+            let help = " Check the address, and that Mini ERP is open on the main PC with sharing turned on. Admin, Sharing there lists what else may be in the way.";
+            if why == main.unreachable() { why + help } else { why }
+        })?;
         self.remember(&main)?;
         Ok(main.into())
     }

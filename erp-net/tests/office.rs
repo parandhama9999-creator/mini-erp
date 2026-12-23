@@ -403,7 +403,7 @@ fn only_pcs_with_the_current_code_get_in() {
     assert!(try_code("").contains("24 letters"));
     assert!(stranger.refused("connect", json!({ "address": " ", "code": code })).contains("name or address"));
     let why = stranger.refused("connect", json!({ "address": "127.0.0.1:9", "code": code }));
-    assert!(why.starts_with("Cannot reach the main PC (127.0.0.1:9)"), "{why}");
+    assert!(why.starts_with("Cannot reach the main PC (127.0.0.1:9)") && why.contains("Admin, Sharing"), "{why}");
     assert!(stranger.refused("connect", json!({ "address": "somewhere:abc", "code": code })).contains("not a port number"));
     assert!(!stranger.dir.0.join("network.json").exists(), "a failed try changes nothing");
     assert_eq!(stranger.ask("me", json!({}))["setup"], true);

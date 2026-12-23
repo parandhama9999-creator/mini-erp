@@ -201,7 +201,9 @@ impl App {
                         self.back_up_daily(db)?;
                     }
                     Err(e) => {
-                        db.audit(&text("username")?, "login failed", &self.pc)?;
+                        // Cut short, so that nobody can fill the log without a password.
+                        let name: String = text("username")?.chars().take(40).collect();
+                        db.audit(&name, "login failed", &self.pc)?;
                         return Err(e);
                     }
                 }
