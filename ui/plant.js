@@ -1,7 +1,7 @@
 // Stock, planning, bills of material, routings, work orders, quality, traceability.
 import { api, app, ask, btn, can, check, chip, date, day, dec, dialog, fields, fmt, grid, guard, h, listScreen, lotName, lotPicker, note, num, optDec, perItem, picker, select, table, tabs, text, toast, today } from './core.js';
 import { printJobCard } from './print.js';
-import { orderForm } from './trade.js';
+import { orderForm, ordersIn } from './trade.js';
 
 const itemOpts = (items) => items.map((i) => [i.id, `${i.code}: ${i.name}`]);
 const MOVE = { GRN: 'Received', DISPATCH: 'Dispatched', ISSUE: 'Issued', PROD: 'Produced', OPEN: 'Opening', ADJ: 'Adjusted', REJECT: 'Rejected', SRET: 'Customer return', PRET: 'Supplier return' };
@@ -104,11 +104,11 @@ const plans = perItem({
 
 // ---------- work orders ----------
 async function woForm(itemId, qtyValue) {
-  const [items, parents, sos] = await Promise.all([api('list_items'), api('bom_parents'), api('list_orders', { kind: 'SO' })]);
+  const [items, parents, sos] = await Promise.all([api('list_items'), api('bom_parents'), ordersIn('pending_so', 'SO')]);
   const makes = items.filter((i) => parents.includes(i.id));
   if (!makes.length) return toast('Define a bill of material first.', true);
   const item = picker(itemOpts(makes), itemId), qty = num(qtyValue), due = date(), lot = text('', { placeholder: 'Blank: use the work order number' }), remarks = text();
-  const so = select([['', 'None'], ...sos.filter((o) => ['Open', 'Partial'].includes(o.status)).map((o) => [o.id, `${o.doc_no}: ${o.party_name}`])]);
+  const so = select([['', 'None'], ...sos.map((o) => [o.id, `${o.doc_no}: ${o.party_name}`])]);
   dialog('New work order', fields(['Item to make', item], ['Quantity', qty], ['Due date', due], ['For sales order', so], ['Output lot number', lot], ['Remarks', remarks]), 'Create work order', async () => {
     if (!item.id_()) throw 'Choose an item that has a bill of material.';
     const no = await api('create_wo', { wo: { item_id: item.id_(), qty: dec(qty), so_id: so.value ? Number(so.value) : null, due_date: due.value, out_lot: lot.value, remarks: remarks.value } });

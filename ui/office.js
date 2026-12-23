@@ -11,7 +11,7 @@ function matching(open, limit) {
   for (const i of open) { i.a = num('0'); i.a.ariaLabel = `Amount for ${i.doc_no}`; }
   const node = open.length ? h('div', {}, h('div', { className: 'bar' }, h('b', {}, 'Match to open invoices'), btn('Fill oldest first', () => { let left = Number(limit()); for (const i of open) { const a = Math.min(left, Number(i.balance)); i.a.value = String(Math.round(a * 100) / 100); left = Math.max(0, left - a); } })),
     grid(['Number', 'Their number', 'Due', 'Balance', 'Match now'], open.map((i) => h('tr', {}, h('td', {}, i.doc_no), h('td', {}, i.party_ref), h('td', {}, day(i.due_date)), h('td', { className: 'num' }, money(i.balance)), h('td', {}, i.a))))) : note('No open invoices. The amount is kept as an advance.');
-  return { node, value: () => open.filter((i) => Number(dec(i.a))).map((i) => ({ invoice_id: i.id, amount: dec(i.a) })) };
+  return { node, value: () => open.filter((i) => Number(dec(i.a)) !== 0).map((i) => ({ invoice_id: i.id, amount: dec(i.a) })) };
 }
 export async function paymentDialog(kind, inv) {
   const cus = kind === 'C', [ps, accounts] = await Promise.all([api('list_parties', { kind }), banks()]);
@@ -71,7 +71,7 @@ const journal = listScreen({
 function accountDialog(a) {
   const code = num(a?.id ?? ''), name = text(a?.name), kind = select(['Asset', 'Liability', 'Equity', 'Income', 'Expense'], a?.kind);
   code.disabled = kind.disabled = !!a;
-  dialog(a ? `Rename ${a.id}` : 'New account', fields(['Code', code], ['Type', kind], ['Name', name, true]), 'Save', () => api('save_account', { code: Number(dec(code)), name: name.value, kind: kind.value }));
+  dialog(a ? `Rename ${a.id}` : 'New account', fields(['Code', code], ['Type', kind], ['Name', name, true]), 'Save', () => api('save_account', { new: !a, code: Number(dec(code)), name: name.value, kind: kind.value }));
 }
 const accounts = listScreen({
   title: 'Chart of Accounts', hint: 'Search code or name', filter: 'kind', local: true, load: async () => (await api('list_accounts')).map((a) => ({ ...a, side: Number(a.balance) < 0 ? 'Cr' : Number(a.balance) > 0 ? 'Dr' : '', shown: Math.abs(a.balance) })),
@@ -107,7 +107,7 @@ async function payroll(root) {
       })), { disabled: !some('Posted') })] : null),
       table([['code', 'Number'], ['name', 'Name'], ['designation', 'Designation'], ['paid_days', 'Paid days', 'num'], ['gross', 'Gross', 'sum'], ['deductions', 'Deductions', 'sum'], ['net', 'Net pay', 'sum'], ['status', 'Status', 'status'], ['', '', (r) => (r.status === 'Not posted' ? '' : h('span', { className: 'rowbtns' }, btn('Payslip', guard(() => printPayslip(r, month)))))]], rows, { empty: 'No active employees.', cls: 'tall' }));
   });
-  root.append(h('div', { className: 'bar' }, monthBox(load), h('span', { className: 'muted' }, 'Days marked absent are deducted. Unmarked days are paid.')), box);
+  root.append(h('div', { className: 'bar' }, monthBox(load), h('span', { className: 'muted' }, 'Days marked absent and days before joining are deducted. Unmarked days are paid.')), box);
   await load();
 }
 
@@ -190,8 +190,10 @@ async function company(root) {
 }
 function userDialog(u, roles) {
   const f = { username: text(u?.username), full_name: text(u?.full_name), role: select(roles, u?.role ?? 'Viewer'), password: h('input', { type: 'password', autocomplete: 'new-password' }) }, active = check(u ? u.status === 'Active' : true);
-  dialog(u ? `Edit ${u.username}` : 'New user', fields(['User name', f.username], ['Full name', f.full_name], ['Role', f.role], [u ? 'New password (blank: keep)' : 'Password (8 or more characters)', f.password], ['May sign in', active, true]), 'Save', () =>
-    api('save_user', { id: u?.id ?? 0, active: active.checked, ...Object.fromEntries(Object.entries(f).map(([k, e]) => [k, e.value])) }));
+  dialog(u ? `Edit ${u.username}` : 'New user', fields(['User name', f.username], ['Full name', f.full_name], ['Role', f.role], [u ? 'New password (blank: keep)' : 'Password (8 or more characters)', f.password], ['May sign in', active, true]), 'Save', async () => {
+    await api('save_user', { id: u?.id ?? 0, active: active.checked, ...Object.fromEntries(Object.entries(f).map(([k, e]) => [k, e.value])) });
+    if (u?.username === app.me.user.username) return () => app.start(); // the name on top and the menu are theirs
+  });
 }
 let roles = [];
 const users = listScreen({

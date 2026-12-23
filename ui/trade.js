@@ -138,20 +138,29 @@ async function invoiceDialog(o, buy) {
   }, true);
 }
 
+// The orders a report names, e.g. those waiting for a bill. A list of orders holds the newest 500 only, so an older one is looked up.
+export async function ordersIn(report, kind) {
+  const nos = new Set((await api('report', { id: report })).rows.map((r) => r.doc_no)), list = (await api('list_orders', { kind })).filter((o) => nos.has(o.doc_no));
+  for (const o of list) nos.delete(o.doc_no);
+  for (const no of nos) list.push(...(await api('list_orders', { kind, search: no })).filter((o) => o.doc_no === no));
+  return list;
+}
 async function chooseOrder(buy) {
-  const open = new Set((await api('report', { id: buy ? 'to_bill' : 'to_invoice' })).rows.map((r) => r.doc_no));
-  if (!open.size) return toast(buy ? 'No received goods are waiting for a bill.' : 'No dispatched goods are waiting for an invoice.', true);
-  const list = (await api('list_orders', { kind: buy ? 'PO' : 'SO' })).filter((o) => open.has(o.doc_no));
+  const list = await ordersIn(buy ? 'to_bill' : 'to_invoice', buy ? 'PO' : 'SO');
+  if (!list.length) return toast(buy ? 'No received goods are waiting for a bill.' : 'No dispatched goods are waiting for an invoice.', true);
   const s = select(list.map((o) => [o.id, `${o.doc_no}: ${o.party_name}${o.party_ref ? ` (${o.party_ref})` : ''}`]));
   dialog(buy ? 'New purchase bill' : 'New sales invoice', fields(['Order', s, true]), 'Next', async () => () => invoiceDialog(byId(list, Number(s.value)), buy));
 }
 
 async function noteDialog(i, buy) {
-  const lines = (await api('invoice', { id: i.id })).lines.filter((l) => Number(l.returnable) > 0);
+  const { head, lines: all } = await api('invoice', { id: i.id }), lines = all.filter((l) => Number(l.returnable) > 0);
   if (!lines.length) return toast(`Everything on ${i.doc_no} has already been returned.`, true);
-  await Promise.all(lines.map(async (l) => { l.q = num('0'); l.q.ariaLabel = `Quantity for ${l.code}`; if (buy) l.lot = await lotPicker(l.item_id); }));
+  // Only what came on this order can go back to its supplier.
+  const came = buy ? (await Promise.all((await api('list_shipments', { kind: 'GRN', search: head.order_no })).filter((s) => s.order_no === head.order_no).map((s) => api('shipment_lines', { id: s.id })))).flat() : [];
+  await Promise.all(lines.map(async (l) => { l.q = num('0'); l.q.ariaLabel = `Quantity for ${l.code}`; if (buy) l.lot = await lotPicker(l.item_id, 'Oldest from this order', came); }));
   const on = date(today()), reason = text(), stock = check(true);
   dialog(`${buy ? 'Debit note' : 'Credit note'} against ${i.doc_no}`, h('div', {}, fields(['Date', on], ['Reason', reason], [buy ? 'Send the goods back from stock' : 'Goods came back to stock (held until inspected)', stock, true]),
+    Number(i.balance) < Number(i.total) ? note('Anything already paid for these goods goes back on account. Match it to another invoice under Receipts & Payments.') : null,
     grid(['Item', 'Can be returned', 'Quantity', ...(buy ? ['From lot'] : [])], lines.map((l) => h('tr', {}, h('td', {}, `${l.code}: ${l.name}`), h('td', { className: 'num' }, `${fmt(l.returnable)} ${l.uom}`), h('td', {}, l.q), buy ? h('td', {}, l.lot) : null)))), 'Post note', async () => {
     toast(`${await api('create_note', { id: i.id, date: on.value, reason: reason.value, move_stock: stock.checked, lines: lines.map((l) => ({ line_id: l.id, qty: dec(l.q), lot: l.lot?.lot() ?? null })) })} posted`);
   }, true);
