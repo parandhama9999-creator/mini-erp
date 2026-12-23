@@ -22,19 +22,27 @@ struct Report {
     title: &'static str,
     area: &'static str,
     ask: Ask,
-    /// (key, label, type): text, num, money, or sum (money with a total line).
+    /// (key, label, type): text, lot, num, money, or sum (money with a total line).
     cols: &'static [(&'static str, &'static str, &'static str)],
     /// ?1 = from date, ?2 = to date, ?3 = account or party id.
     sql: &'static str,
+}
+
+/// The other party as printed on the invoice `i`, even if their record `p` changed later.
+/// A blank is filled from the record, as it is on the invoice.
+macro_rules! issued {
+    ($printed:literal, $now:literal) => {
+        concat!("COALESCE(NULLIF(json_extract(i.details,'$.party.", $printed, "'),''),p.", $now, ")")
+    };
 }
 
 const REPORTS: &[Report] = &[
     // ---------- sales ----------
     Report { id: "sales_register", title: "Sales register", area: "sales", ask: Ask::Period,
         cols: &[("doc_date","Date","text"),("doc_no","Number","text"),("party","Customer","text"),("gstin","GSTIN","text"),("taxable","Taxable","sum"),("cgst","CGST","sum"),("sgst","SGST","sum"),("igst","IGST","sum"),("total","Total","sum")],
-        sql: "SELECT i.doc_date, i.doc_no, p.name AS party, p.gstin, s*i.taxable AS \"taxable#\", s*i.cgst AS \"cgst#\", s*i.sgst AS \"sgst#\", s*i.igst AS \"igst#\", s*i.total AS \"total#\"
+        sql: concat!("SELECT i.doc_date, i.doc_no, ", issued!("party_name", "name"), " AS party, ", issued!("gstin", "gstin"), " AS gstin, s*i.taxable AS \"taxable#\", s*i.cgst AS \"cgst#\", s*i.sgst AS \"sgst#\", s*i.igst AS \"igst#\", s*i.total AS \"total#\"
               FROM (SELECT *, CASE kind WHEN 'CN' THEN -1 ELSE 1 END AS s FROM invoices) i JOIN parties p ON p.id=i.party_id
-              WHERE i.kind IN ('SI','CN') AND i.status='Posted' AND i.doc_date BETWEEN ?1 AND ?2 ORDER BY i.doc_date, i.id" },
+              WHERE i.kind IN ('SI','CN') AND i.status='Posted' AND i.doc_date BETWEEN ?1 AND ?2 ORDER BY i.doc_date, i.id") },
     Report { id: "sales_by_customer", title: "Sales by customer", area: "sales", ask: Ask::Period,
         cols: &[("party","Customer","text"),("invoices","Invoices","num"),("taxable","Net sales","sum")],
         sql: "SELECT p.name AS party, SUM(i.kind='SI') AS invoices, SUM(CASE i.kind WHEN 'CN' THEN -i.taxable ELSE i.taxable END) AS \"taxable#\"
@@ -54,9 +62,9 @@ const REPORTS: &[Report] = &[
     // ---------- purchase ----------
     Report { id: "purchase_register", title: "Purchase register", area: "purchase", ask: Ask::Period,
         cols: &[("doc_date","Date","text"),("doc_no","Number","text"),("party","Supplier","text"),("party_ref","Supplier's number","text"),("gstin","GSTIN","text"),("taxable","Taxable","sum"),("tax","GST","sum"),("total","Total","sum")],
-        sql: "SELECT i.doc_date, i.doc_no, p.name AS party, i.party_ref, p.gstin, s*i.taxable AS \"taxable#\", s*(i.cgst+i.sgst+i.igst) AS \"tax#\", s*i.total AS \"total#\"
+        sql: concat!("SELECT i.doc_date, i.doc_no, ", issued!("party_name", "name"), " AS party, i.party_ref, ", issued!("gstin", "gstin"), " AS gstin, s*i.taxable AS \"taxable#\", s*(i.cgst+i.sgst+i.igst) AS \"tax#\", s*i.total AS \"total#\"
               FROM (SELECT *, CASE kind WHEN 'DN' THEN -1 ELSE 1 END AS s FROM invoices) i JOIN parties p ON p.id=i.party_id
-              WHERE i.kind IN ('PI','DN') AND i.status='Posted' AND i.doc_date BETWEEN ?1 AND ?2 ORDER BY i.doc_date, i.id" },
+              WHERE i.kind IN ('PI','DN') AND i.status='Posted' AND i.doc_date BETWEEN ?1 AND ?2 ORDER BY i.doc_date, i.id") },
     Report { id: "pending_po", title: "Pending purchase orders", area: "purchase", ask: Ask::Nothing,
         cols: &[("doc_no","Order","text"),("due_date","Due","text"),("party","Supplier","text"),("code","Item","text"),("qty","Ordered","num"),("done","Received","num"),("pending","Pending","num"),("value","Pending value","sum")],
         sql: "SELECT o.doc_no, o.due_date, p.name AS party, i.code, l.qty AS \"qty#\", l.done_qty AS \"done#\", l.qty-l.done_qty AS \"pending#\", (l.qty-l.done_qty)/1e6*l.rate*(1-l.disc_pct/1e8) AS \"value#\"
@@ -81,7 +89,7 @@ const REPORTS: &[Report] = &[
                      SUM(CASE WHEN m.move_date>=?1 AND m.qty<0 THEN -m.qty ELSE 0 END) AS \"went#\", SUM(m.qty) AS \"close#\"
               FROM stock_moves m JOIN items i ON i.id=m.item_id WHERE m.move_date<=?2 GROUP BY i.id ORDER BY i.code" },
     Report { id: "lots", title: "Lots in stock with age", area: "stores", ask: Ask::Nothing,
-        cols: &[("code","Item","text"),("lot","Lot","text"),("qty","Quantity","num"),("uom","Unit","text"),("since","Since","text"),("age","Age (days)","num"),("state","State","text")],
+        cols: &[("code","Item","text"),("lot","Lot","lot"),("qty","Quantity","num"),("uom","Unit","text"),("since","Since","text"),("age","Age (days)","num"),("state","State","text")],
         sql: "SELECT i.code, m.lot_no AS lot, SUM(m.qty) AS \"qty#\", i.uom, MIN(m.move_date) AS since, CAST(julianday(date(now_local()))-julianday(MIN(m.move_date)) AS INTEGER) AS age,
                      CASE WHEN EXISTS(SELECT 1 FROM inspections q WHERE q.item_id=m.item_id AND q.lot_no=m.lot_no AND q.status='Pending') THEN 'On hold' ELSE 'Released' END AS state
               FROM stock_moves m JOIN items i ON i.id=m.item_id GROUP BY m.item_id, m.lot_no HAVING SUM(m.qty)>0 ORDER BY age DESC, i.code" },
@@ -105,7 +113,7 @@ const REPORTS: &[Report] = &[
         sql: "SELECT j.log_date, w.wo_no, o.seq || ' ' || o.operation AS operation, c.code AS center, j.operator, j.good AS \"good#\", j.scrap AS \"scrap#\", j.minutes AS \"minutes#\", j.remarks
               FROM job_logs j JOIN wo_operations o ON o.id=j.op_id JOIN work_orders w ON w.id=o.wo_id JOIN work_centers c ON c.id=o.work_center_id WHERE j.log_date BETWEEN ?1 AND ?2 ORDER BY j.id" },
     Report { id: "rejections", title: "Rejections", area: "quality", ask: Ask::Period,
-        cols: &[("done_date","Date","text"),("doc_no","Inspection","text"),("stage","Stage","text"),("code","Item","text"),("lot_no","Lot","text"),("qty","Inspected","num"),("bad","Rejected","num"),("value","Loss","sum"),("remarks","Reason","text")],
+        cols: &[("done_date","Date","text"),("doc_no","Inspection","text"),("stage","Stage","text"),("code","Item","text"),("lot_no","Lot","lot"),("qty","Inspected","num"),("bad","Rejected","num"),("value","Loss","sum"),("remarks","Reason","text")],
         sql: "SELECT q.done_date, q.doc_no, q.stage, i.code, q.lot_no, q.qty AS \"qty#\", q.rejected_qty AS \"bad#\", COALESCE((SELECT -SUM(value) FROM stock_moves WHERE ref_type='REJECT' AND ref_no=q.doc_no),0) AS \"value#\", q.remarks
               FROM inspections q JOIN items i ON i.id=q.item_id WHERE q.rejected_qty>0 AND q.done_date BETWEEN ?1 AND ?2 ORDER BY q.id" },
     // ---------- accounts ----------
@@ -123,12 +131,12 @@ const REPORTS: &[Report] = &[
                 UNION ALL SELECT 7, 'Output less input', NULL, SUM(CASE WHEN o<3 THEN c ELSE -c END), SUM(CASE WHEN o<3 THEN s ELSE -s END), SUM(CASE WHEN o<3 THEN i ELSE -i END), 1 FROM r) ORDER BY o" },
     Report { id: "gst_rates", title: "GST on sales by rate and place", area: "accounts", ask: Ask::Period,
         cols: &[("type","Type","text"),("pos","Place of supply","text"),("rate","Rate %","num"),("taxable","Taxable","sum"),("cgst","CGST","sum"),("sgst","SGST","sum"),("igst","IGST","sum")],
-        sql: "SELECT CASE WHEN p.gstin<>'' THEN 'Registered (B2B)' ELSE 'Unregistered (B2C)' END AS type, i.pos, l.gst_rate AS \"rate#\", SUM(s*l.taxable) AS \"taxable#\", SUM(s*l.cgst) AS \"cgst#\", SUM(s*l.sgst) AS \"sgst#\", SUM(s*l.igst) AS \"igst#\"
+        sql: concat!("SELECT CASE WHEN ", issued!("gstin", "gstin"), "<>'' THEN 'Registered (B2B)' ELSE 'Unregistered (B2C)' END AS type, i.pos, l.gst_rate AS \"rate#\", SUM(s*l.taxable) AS \"taxable#\", SUM(s*l.cgst) AS \"cgst#\", SUM(s*l.sgst) AS \"sgst#\", SUM(s*l.igst) AS \"igst#\"
               FROM invoice_lines l JOIN (SELECT *, CASE kind WHEN 'CN' THEN -1 ELSE 1 END AS s FROM invoices) i ON i.id=l.invoice_id JOIN parties p ON p.id=i.party_id
-              WHERE i.kind IN ('SI','CN') AND i.status='Posted' AND i.doc_date BETWEEN ?1 AND ?2 GROUP BY 1,2,3 ORDER BY 1,2,3" },
+              WHERE i.kind IN ('SI','CN') AND i.status='Posted' AND i.doc_date BETWEEN ?1 AND ?2 GROUP BY 1,2,3 ORDER BY 1,2,3") },
     Report { id: "hsn", title: "HSN summary of sales", area: "accounts", ask: Ask::Period,
         cols: &[("hsn","HSN","text"),("uom","Unit","text"),("qty","Quantity","num"),("rate","Rate %","num"),("taxable","Taxable","sum"),("tax","GST","sum")],
-        sql: "SELECT CASE l.hsn WHEN '' THEN '(not set)' ELSE l.hsn END AS hsn, t.uom, SUM(s*l.qty) AS \"qty#\", l.gst_rate AS \"rate#\", SUM(s*l.taxable) AS \"taxable#\", SUM(s*(l.cgst+l.sgst+l.igst)) AS \"tax#\"
+        sql: "SELECT COALESCE(NULLIF(l.hsn,''),NULLIF(t.hsn,''),'(not set)') AS hsn, l.uom, SUM(s*l.qty) AS \"qty#\", l.gst_rate AS \"rate#\", SUM(s*l.taxable) AS \"taxable#\", SUM(s*(l.cgst+l.sgst+l.igst)) AS \"tax#\"
               FROM invoice_lines l JOIN (SELECT *, CASE kind WHEN 'CN' THEN -1 ELSE 1 END AS s FROM invoices) i ON i.id=l.invoice_id JOIN items t ON t.id=l.item_id
               WHERE i.kind IN ('SI','CN') AND i.status='Posted' AND i.doc_date BETWEEN ?1 AND ?2 GROUP BY 1,2,l.gst_rate ORDER BY 1" },
     Report { id: "trial_balance", title: "Trial balance", area: "accounts", ask: Ask::AsAt,
@@ -176,21 +184,24 @@ const REPORTS: &[Report] = &[
 
 type Cols = &'static [(&'static str, &'static str, &'static str)];
 const LEDGER_COLS: Cols = &[("doc_date","Date","text"),("kind","Type","text"),("ref_no","Reference","text"),("narration","Details","text"),("debit","Debit","money"),("credit","Credit","money"),("balance","Balance","money")];
-const AGE_COLS: Cols = &[("party","Name","text"),("current","Not due","sum"),("d30","1 to 30 days","sum"),("d60","31 to 60 days","sum"),("d90","61 to 90 days","sum"),("older","Over 90 days","sum"),("advance","Less: advances","sum"),("total","Total","sum")];
+const AGE_COLS: Cols = &[("party","Name","text"),("current","Not due","sum"),("d30","1 to 30 days","sum"),("d60","31 to 60 days","sum"),("d90","61 to 90 days","sum"),("older","Over 90 days","sum"),("account","On account","sum"),("total","Total","sum")];
 
+/// "On account" is what belongs to no invoice: advances, and journal entries such as an opening
+/// balance. Without it the total would not be what the party really owes.
 macro_rules! ageing {
-    ($inv:literal, $pay:literal) => {
-        concat!("SELECT name AS party, c AS \"current#\", d30 AS \"d30#\", d60 AS \"d60#\", d90 AS \"d90#\", older AS \"older#\", -adv AS \"advance#\", c+d30+d60+d90+older-adv AS \"total#\" FROM (
+    ($inv:literal, $pay:literal, $journal:literal) => {
+        concat!("SELECT name AS party, c AS \"current#\", d30 AS \"d30#\", d60 AS \"d60#\", d90 AS \"d90#\", older AS \"older#\", acc AS \"account#\", c+d30+d60+d90+older+acc AS \"total#\" FROM (
             SELECT p.name, COALESCE(SUM(CASE WHEN late<=0 THEN balance END),0) AS c, COALESCE(SUM(CASE WHEN late BETWEEN 1 AND 30 THEN balance END),0) AS d30,
                    COALESCE(SUM(CASE WHEN late BETWEEN 31 AND 60 THEN balance END),0) AS d60, COALESCE(SUM(CASE WHEN late BETWEEN 61 AND 90 THEN balance END),0) AS d90,
                    COALESCE(SUM(CASE WHEN late>90 THEN balance END),0) AS older,
-                   COALESCE((SELECT SUM(y.amount - COALESCE((SELECT SUM(amount) FROM allocations WHERE payment_id=y.id),0)) FROM payments y WHERE y.party_id=p.id AND y.kind='", $pay, "'),0) AS adv
+                   COALESCE((SELECT SUM(", $journal, ") FROM posted WHERE party_id=p.id AND kind='Journal'),0)
+                   - COALESCE((SELECT SUM(y.amount - COALESCE((SELECT SUM(amount) FROM allocations WHERE payment_id=y.id),0)) FROM payments y WHERE y.party_id=p.id AND y.kind='", $pay, "'),0) AS acc
             FROM parties p LEFT JOIN (SELECT party_id, balance, julianday(date(now_local()))-julianday(due_date) AS late FROM invoice_balance WHERE kind='", $inv, "' AND balance<>0) i ON i.party_id=p.id
-            GROUP BY p.id) WHERE c<>0 OR d30<>0 OR d60<>0 OR d90<>0 OR older<>0 OR adv<>0 ORDER BY 8 DESC")
+            GROUP BY p.id) WHERE c<>0 OR d30<>0 OR d60<>0 OR d90<>0 OR older<>0 OR acc<>0 ORDER BY 8 DESC")
     };
 }
-const AGE_SI: &str = ageing!("SI", "RC");
-const AGE_PI: &str = ageing!("PI", "PY");
+const AGE_SI: &str = ageing!("SI", "RC", "CASE account_id WHEN 1100 THEN amount END");
+const AGE_PI: &str = ageing!("PI", "PY", "CASE account_id WHEN 2000 THEN -amount END");
 
 /// Area a report belongs to, for the permission check.
 pub(crate) fn area(id: &str) -> &'static str {

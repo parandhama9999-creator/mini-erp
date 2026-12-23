@@ -86,15 +86,18 @@ fn an_issued_invoice_never_changes() {
     db.opening_stock(ids.riv, d("100"), d("1"), "A").unwrap();
     let mut p = db.list_parties(PartyKind::Customer, "").unwrap().into_iter().find(|p| p.id == ids.local).unwrap();
     p.address = "12 Old Road".into();
+    p.gstin = "36AAAAA0000A1Z5".into();
     db.save_party(&p).unwrap();
     sell(&mut db, &ids, ids.local, "");
     let id = db.list_invoices("sales", "").unwrap()[0]["id"].as_i64().unwrap();
     p.address = "99 New Road".into();
     p.name = "Renamed Ltd".into();
+    p.gstin = "".into();
     db.save_party(&p).unwrap();
     let mut item = db.get_item(ids.riv).unwrap();
     let was = item.name.clone();
     item.name = "Something else".into();
+    item.uom = "KG".into();
     db.save_item(&item).unwrap();
     db.save_settings(json!({ "company_name": "New Owner Ltd", "state_code": "36", "address": "Plot 7" }).as_object().unwrap()).unwrap();
     let inv = db.invoice(id).unwrap();
@@ -103,6 +106,10 @@ fn an_issued_invoice_never_changes() {
     // It had no company address when issued, so that blank is completed, and only the GSTIN is still missing.
     assert_eq!(inv["company"]["address"], "Plot 7");
     assert_eq!(inv["missing"], json!(["your GSTIN"]));
+    // The registers that a GST return is made from must say what the invoice says.
+    let row = |report: &str| db.report(report, "", "", None).unwrap()["rows"][0].clone();
+    assert_eq!((&row("sales_register")["party"], &row("sales_register")["gstin"]), (&json!("Sample Local Engineering"), &json!("36AAAAA0000A1Z5")));
+    assert_eq!((&row("gst_rates")["type"], &row("hsn")["uom"]), (&json!("Registered (B2B)"), &inv["lines"][0]["uom"]));
 }
 
 #[test]
