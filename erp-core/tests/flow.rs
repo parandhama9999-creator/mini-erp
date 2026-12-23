@@ -240,6 +240,12 @@ fn bad_input_is_an_error_not_a_crash() {
     assert!(msg(db.save_order(&bad)).contains("Invalid date"));
     assert!(db.save_order(&new_order(OrderKind::Purchase, ids.cus, vec![nl(ids.rm, "1", "1")])).is_err(), "customer on a PO");
     assert!(db.delete_item(ids.rm).is_err());
+    let gone = db.save_item(&Item { code: "OLD-PART".into(), name: "Dropped from the BOM later".into(), ..Default::default() }).unwrap();
+    db.save_bom_line(ids.riv, gone, d("1")).unwrap();
+    wo(&mut db, ids.riv, "10", "");
+    let line = db.bom(ids.riv).unwrap().into_iter().find(|b| b.component_id == gone).unwrap().id;
+    db.delete_bom_line(line).unwrap();
+    assert!(msg(db.delete_item(gone)).contains("work orders"));
     let dup = Item { code: "RM-AL2117".into(), name: "x".into(), ..Default::default() };
     assert!(msg(db.save_item(&dup)).contains("already exists"));
     let p = Party { code: "Z".into(), name: "Z".into(), gstin: "SHORT".into(), ..Default::default() };

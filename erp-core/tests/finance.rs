@@ -225,6 +225,16 @@ fn journals_are_checked() {
     assert!(db.save_journal("", "x", &[l(1100, "100", "0", None), l(1010, "0", "100", None)]).is_err(), "receivable needs a party");
     db.save_journal("", "Old balance", &[l(1100, "100", "0", Some(ids.cus)), l(3100, "0", "100", None)]).unwrap();
     books_ok(&db);
+    assert!(msg(db.save_payment(PartyKind::Customer, ids.cus, "", 1010, d("0.004"), "", "", &[])).contains("greater than zero"));
+}
+
+#[test]
+fn a_new_account_needs_a_new_code() {
+    let (mut db, _) = setup();
+    assert!(msg(db.save_account(true, 4000, "Scrap sales", "Income")).contains("4000 already exists: Sales"));
+    db.save_account(true, 4010, "Scrap sales", "Income").unwrap();
+    db.save_account(false, 4010, "Sale of scrap", "Income").unwrap();
+    assert!(db.list_accounts().unwrap().iter().any(|a| a["id"] == 4010 && a["name"] == "Sale of scrap"));
 }
 
 #[test]
@@ -250,6 +260,20 @@ fn payroll_uses_attendance() {
 }
 
 #[test]
+fn pay_starts_on_the_joining_date() {
+    let (mut db, _) = setup();
+    let e = json!({ "name": "Meena", "monthly_pay": "30000", "join_date": "2026-11-16", "active": "Yes" });
+    db.save_register("employees", 0, e.as_object().unwrap()).unwrap();
+    let id = db.register_rows("employees", "").unwrap()[0]["id"].as_i64().unwrap();
+    assert!(db.payroll("2026-10").unwrap().is_empty());
+    assert_eq!(db.payroll("2026-11").unwrap()[0]["gross"], "15000");
+    db.mark_attendance(id, "2026-11-10", "A").unwrap(); // not here yet, so not counted twice
+    db.mark_attendance(id, "2026-11-20", "A").unwrap();
+    let paid_days = |month: &str| db.payroll(month).unwrap()[0]["paid_days"].clone();
+    assert_eq!((paid_days("2026-11"), paid_days("2026-12")), (json!("14"), json!("31")));
+}
+
+#[test]
 fn registers_validate_and_schedule() {
     let (mut db, _) = setup();
     let mut save = |t: &str, v: Value| db.save_register(t, 0, v.as_object().unwrap());
@@ -261,6 +285,36 @@ fn registers_validate_and_schedule() {
     assert!(save("users; DROP TABLE items", json!({})).is_err());
     assert_eq!(db.register_rows("gauges", "").unwrap()[0]["next_due"], "2027-01-01");
     assert!(db.register_rows("leads", "acme").unwrap()[0]["code"].as_str().unwrap().starts_with("LD-"));
+
+    // The form sends every field back as shown, so recording a calibration still holds the old next date.
+    let mut edit = |field: &str, v: &str| {
+        let mut row = db.register_rows("gauges", "").unwrap()[0].as_object().unwrap().clone();
+        row.insert(field.into(), json!(v));
+        db.save_register("gauges", row["id"].as_i64().unwrap(), &row).unwrap();
+        db.register_rows("gauges", "").unwrap()[0]["next_due"].clone()
+    };
+    assert_eq!(edit("last_done", "2026-12-20"), "2027-12-20");
+    assert_eq!(edit("next_due", "2027-06-30"), "2027-06-30", "a date the user chose stays");
+    assert_eq!(edit("name", "Micrometer 0-25"), "2027-06-30");
+}
+
+#[test]
+fn a_reminder_finds_its_row() {
+    let (mut db, _) = setup();
+    let mut save = |t: &str, v: Value| db.save_register(t, 0, v.as_object().unwrap()).unwrap();
+    save("work_centers", json!({ "code": "CH1", "name": "Header" }));
+    save("leads", json!({ "company": "Acme", "stage": "New", "next_due": "2020-01-01" }));
+    save("maintenance", json!({ "work_center_id": "1", "task": "Grease", "next_due": "2020-01-01" }));
+    save("gauges", json!({ "code": "M1", "name": "Micrometer", "next_due": "2020-01-01" }));
+    save("ncrs", json!({ "problem": "Cracks", "disposition": "Pending", "status": "Open", "next_due": "2020-01-01" }));
+    // The lists hold the newest 500 rows, so the screen opens with this text in its search box.
+    let due = db.reminders().unwrap();
+    assert_eq!(due.len(), 4);
+    for r in due {
+        let reg = registers::REGISTERS.iter().find(|x| r["screen"] == x.title).unwrap();
+        let hits = db.register_rows(reg.table, r["find"].as_str().unwrap()).unwrap();
+        assert!(hits.iter().any(|x| x["id"] == r["id"]), "{r}");
+    }
 }
 
 #[test]
@@ -314,4 +368,17 @@ fn sign_in_permissions_and_audit() {
     app.call("login", &json!({ "username": "boss", "password": "unit-test-pass-1" })).unwrap();
     let log = app.call("audit_log", &json!({})).unwrap().to_string();
     assert!(log.contains("save_user") && log.contains("login failed") && !log.contains("unit-test-pass"), "{log}");
+
+    // A change to one's own user counts at once, and a new password does not undo it.
+    app.call("save_user", &json!({ "id": 0, "username": "other", "role": "Admin", "active": true, "password": "unit-test-pass-4" })).unwrap();
+    app.call("save_user", &json!({ "id": 1, "username": "chief", "role": "Viewer", "active": true })).unwrap();
+    assert!(msg(app.call("list_users", &json!({}))).contains("not allowed"));
+    app.call("change_password", &json!({ "old": "unit-test-pass-1", "new": "unit-test-pass-5" })).unwrap();
+    let me = app.call("login", &json!({ "username": "chief", "password": "unit-test-pass-5" })).unwrap();
+    assert_eq!(me["user"]["role"], "Viewer");
+    app.call("login", &json!({ "username": "other", "password": "unit-test-pass-4" })).unwrap();
+    app.call("save_user", &json!({ "id": 3, "username": "other", "role": "Viewer", "active": false })).unwrap_err();
+    app.call("save_user", &json!({ "id": 1, "username": "chief", "role": "Admin", "active": true })).unwrap();
+    app.call("save_user", &json!({ "id": 3, "username": "other", "role": "Admin", "active": false })).unwrap();
+    assert!(msg(app.call("list_items", &json!({}))).contains("sign in"), "switched off, so signed out");
 }
