@@ -122,6 +122,35 @@ fn work_order_with_scrap_can_finish_and_absorbs_cost() {
 }
 
 #[test]
+fn output_costs_what_it_used() {
+    let (mut db, ids) = setup();
+    receive(&mut db, &ids, ids.rm, "100", "400", "HEAT-1");
+    let value = |db: &Db| db.stock_position("FG-RIV").unwrap()[0]["value"].clone();
+    let issue = |material_id, q: &str| [IssueLine { material_id, qty: d(q), lot: None }];
+
+    // Half the material issued and all of it used: nothing is lost by closing here.
+    let w = wo(&mut db, ids.riv, "10000", "");
+    let mat = db.wo_materials(w).unwrap()[0].id;
+    db.issue_materials(w, &issue(mat, "3"), false, "").unwrap();
+    db.report_production(w, d("5000"), d("0"), "").unwrap();
+    assert_eq!(value(&db), "1200");
+    db.close_wo(w).unwrap();
+    assert_eq!((balance(&db, 1210), balance(&db, 5110)), (d("0"), d("0")));
+
+    // Too much issued: the surplus goes back at its own cost, not into the first pieces.
+    let w = wo(&mut db, ids.riv, "10000", "");
+    let mat = db.wo_materials(w).unwrap()[0].id;
+    db.issue_materials(w, &issue(mat, "10"), true, "").unwrap();
+    db.report_production(w, d("5000"), d("0"), "").unwrap();
+    assert_eq!(value(&db), "2400");
+    db.return_material(w, mat, d("4"), "HEAT-1").unwrap();
+    assert_eq!(balance(&db, 1210), d("1200"));
+    db.report_production(w, d("5000"), d("0"), "").unwrap();
+    assert_eq!((value(&db), balance(&db, 1210), balance(&db, 1200)), ("3600".into(), d("0"), d("40000")));
+    books_ok(&db);
+}
+
+#[test]
 fn job_cards_follow_the_routing() {
     let (mut db, ids) = setup();
     db.opening_stock(ids.ti, d("10"), d("6000"), "T1").unwrap();
