@@ -1,0 +1,14 @@
+[workspace]
+members = ["erp-core", "erp-app"]
+resolver = "2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+
+# Password hashing is deliberately heavy; unoptimised it takes seconds.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

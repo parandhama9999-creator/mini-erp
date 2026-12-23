@@ -1,0 +1,6 @@
+target/
+erp-app/gen/
+node_modules/
+*.db
+*.db-wal
+*.db-shm

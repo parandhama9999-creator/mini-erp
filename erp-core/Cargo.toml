@@ -1,0 +1,20 @@
+[package]
+name = "erp-core"
+version = "1.0.0"
+edition = "2021"
+license-file = "../LICENSE.txt"
+publish = false
+description = "Mini ERP business rules and SQLite storage (no UI)"
+
+[features]
+default = ["bundled"]
+# Compile SQLite into the program (needs a C compiler).
+bundled = ["rusqlite/bundled"]
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["functions"] }
+rust_decimal = { version = "1", features = ["serde-with-str"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }

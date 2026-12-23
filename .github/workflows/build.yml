@@ -1,0 +1,53 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The version THIRD-PARTY-NOTICES.txt was written for.
+  RUST_VERSION: 1.100.0
+  TAURI_CLI: "@tauri-apps/cli@2.13.1"
+
+jobs:
+  test:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install $env:RUST_VERSION --profile minimal --no-self-update && rustup default $env:RUST_VERSION
+      - run: cargo test -p erp-core --locked --no-fail-fast
+
+  installer:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install $env:RUST_VERSION --profile minimal --no-self-update && rustup default $env:RUST_VERSION
+      - name: Check every library's licence
+        run: python tools/notices.py
+      - name: Check that the notices file is up to date
+        run: git diff --exit-code --stat -- THIRD-PARTY-NOTICES.txt
+      - run: npx --yes $env:TAURI_CLI build --ci -- --locked
+        working-directory: erp-app
+      - name: Name the installer and record its checksum
+        run: |
+          $version = (Get-Content erp-app/tauri.conf.json | ConvertFrom-Json).version
+          New-Item -ItemType Directory out | Out-Null
+          $file = "MiniERP-$version-setup.exe"
+          Copy-Item "target/release/bundle/nsis/*-setup.exe" "out/$file"
+          "$((Get-FileHash "out/$file" -Algorithm SHA256).Hash.ToLower())  $file" | Tee-Object "out/SHA256SUMS.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer
+          path: out/
+          if-no-files-found: error

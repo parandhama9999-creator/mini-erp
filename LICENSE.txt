@@ -1,0 +1,83 @@
+MINI ERP SOFTWARE LICENCE
+Version 1, 23 December 2026
+
+Copyright (c) 2026 parandhama9999-creator. All rights reserved.
+
+In this licence, "the Owner" is the copyright owner named above, "the Software"
+is the Mini ERP program, its installer, its source code and its documents, and
+"you" is the person or business installing or using it. By installing or using
+the Software you accept this licence. If you do not accept it, do not install
+or use the Software.
+
+1. TRYING THE SOFTWARE
+You may install and use the Software free of charge for 30 days to decide
+whether to buy it.
+
+2. USING THE SOFTWARE AFTER THAT
+After 30 days you need a paid licence from the Owner. The Owner's invoice or
+written agreement says how many companies and computers it covers and for how
+long. Where it does not say, a paid licence covers one company, on computers
+which that company controls, with no end date. The company's accountant and
+auditor may use the Software to do their work for that company.
+
+3. WHAT YOU MAY NOT DO
+Unless the Owner agrees in writing, you may not:
+  (a) sell, rent, lend, share, publish or sublicense the Software, or give
+      copies of it to others;
+  (b) change the Software, or use any part of it in another product;
+  (c) remove or hide its copyright or licence notices.
+This does not take away any right that the law gives you and that an agreement
+cannot remove. You may keep backup copies.
+
+4. THE SOURCE CODE
+The source code is public so that it can be read and checked. It is not open
+source. Apart from reading it, and the viewing and forking inside GitHub that
+GitHub's Terms of Service allow, no right to copy, change, build, use or
+distribute the source code is given except by this licence or in writing by
+the Owner.
+
+5. PARTS MADE BY OTHERS
+The Software contains parts made by others under their own licences, listed in
+THIRD-PARTY-NOTICES.txt and in the program under About. Those licences apply to
+those parts, and nothing in this licence limits the rights they give you. Parts supplied by Microsoft may be used only as part of the Software; you
+may not reverse engineer them except where the law or their own licence allows
+it. The Microsoft Edge WebView2 Runtime, which the Software needs, is supplied
+by Microsoft under Microsoft's own terms.
+
+6. YOUR DATA
+Your business data is yours. The Software keeps it on your own computer and
+does not send it to the Owner. You are responsible for who can use that
+computer, for keeping backups in a safe place, for checking that a backup can
+be restored, and for keeping records for as long as the law requires. If your
+licence ends you may still open the Software to read and export your data.
+
+7. TAX AND LEGAL RULES
+The Software is a tool for keeping records. It is not tax, accounting or legal
+advice. You are responsible for checking your settings, tax rates, HSN codes,
+documents and returns, with a qualified adviser where needed. In particular,
+this version does not register e-invoices or produce e-way bills, does not
+file returns, and does not calculate provident fund, ESI, professional tax or
+tax deducted at source. A business that must do these things has to do them in
+another way.
+
+8. NO WARRANTY
+As far as the law allows, the Software is provided "as is", without any
+warranty that it is free of errors, will run without interruption or is
+suitable for a particular purpose, unless the Owner promises otherwise in
+writing.
+
+9. LIMIT OF LIABILITY
+As far as the law allows, the Owner is not liable for lost profit, lost
+business, lost data, penalties, or indirect loss arising from the Software, and
+the Owner's total liability is limited to what you paid for the Software in the
+12 months before the claim. Nothing in this licence limits liability that the
+law does not allow to be limited.
+
+10. ENDING THE LICENCE
+This licence ends if you break it and do not put that right within 30 days of
+being asked. You must then stop using the Software, except to read and export
+your data as described in section 6.
+
+11. LAW
+This licence is governed by the laws of India, and the courts of India have
+jurisdiction. If part of it cannot be enforced, the rest still applies.

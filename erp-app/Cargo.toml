@@ -1,0 +1,20 @@
+[package]
+name = "erp-app"
+version = "1.0.0"
+edition = "2021"
+license-file = "../LICENSE.txt"
+publish = false
+description = "Mini ERP desktop app (Tauri shell)"
+
+[features]
+default = ["bundled"]
+# SQLite compiled into the app. Without it, the app links to an SQLite you provide.
+bundled = ["erp-core/bundled"]
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+tauri = "2"
+serde_json = "1"
+erp-core = { path = "../erp-core", default-features = false }
