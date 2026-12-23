@@ -106,6 +106,91 @@ fn returns_and_notes() {
     books_ok(&db);
 }
 
+/// One order line, shipped and billed in full. Returns (invoice id, invoice line id).
+fn sold(db: &mut Db, party: i64, item: i64, qty: &str, rate: &str) -> (i64, i64) {
+    let (id, l) = order(db, OrderKind::Sales, party, item, qty, rate);
+    ship(db, id, vec![line(l, qty)], "").unwrap();
+    db.create_invoice(InvoiceKind::Sales, id, "", "", "", &[bill(l, qty)]).unwrap();
+    let inv = first_invoice(db, "sales")["id"].as_i64().unwrap();
+    (inv, db.invoice(inv).unwrap()["lines"][0]["id"].as_i64().unwrap())
+}
+
+#[test]
+fn bills_in_parts_clear_all_that_was_received() {
+    let (mut db, ids) = setup();
+    // 301.01 received, but 3 x 100.34 billed: the paisa is a variance, not something still unbilled.
+    let (po, l) = receive(&mut db, &ids, ids.rm, "3", "100.335", "H1");
+    for no in ["B1", "B2", "B3"] {
+        db.create_invoice(InvoiceKind::Purchase, po, "", no, "", &[bill(l, "1")]).unwrap();
+    }
+    assert_eq!((balance(&db, 2200), balance(&db, 5120)), (d("0"), d("0.01")));
+    books_ok(&db);
+}
+
+#[test]
+fn customer_returns_undo_the_dispatch() {
+    let (mut db, ids) = setup();
+    db.opening_stock(ids.riv, d("100"), d("1"), "A").unwrap();
+    db.opening_stock(ids.riv, d("60"), d("2"), "B").unwrap();
+    db.save_order(&new_order(OrderKind::Sales, ids.local, vec![nl(ids.riv, "80", "10"), nl(ids.riv, "80", "11")])).unwrap();
+    let id = db.list_orders(OrderKind::Sales, "").unwrap()[0].id;
+    let ls: Vec<i64> = db.order_lines(id).unwrap().iter().map(|l| l.id).collect();
+    ship(&mut db, id, vec![line(ls[0], "80"), line(ls[1], "80")], "").unwrap();
+    db.create_invoice(InvoiceKind::Sales, id, "", "", "", &[bill(ls[0], "80"), bill(ls[1], "80")]).unwrap();
+    let inv = first_invoice(&db, "sales")["id"].as_i64().unwrap();
+    let back: Vec<_> = db.invoice(inv).unwrap()["lines"].as_array().unwrap().iter().map(|l| ReturnLine { line_id: l["id"].as_i64().unwrap(), qty: d("80"), lot: None }).collect();
+    db.create_note(inv, "", "wrong size", true, &back).unwrap();
+    // At the cost it left with, although no stock was left to take an average from,
+    // and never more of a lot than went out, although two lines share the lots.
+    assert_eq!((db.stock_position("FG-RIV").unwrap()[0]["value"].clone(), balance(&db, 5000)), (json!("220"), d("0")));
+    let lots: Vec<_> = db.lot_balances(ids.riv, false).unwrap().into_iter().map(|b| (b.lot_no, b.qty)).collect();
+    assert_eq!(lots, [("A".to_string(), d("100")), ("B".to_string(), d("60"))]);
+    books_ok(&db);
+}
+
+#[test]
+fn a_supplier_gets_back_only_what_it_sent() {
+    let (mut db, ids) = setup();
+    receive(&mut db, &ids, ids.rm, "10", "400", "OTHER");
+    let (po, l) = receive(&mut db, &ids, ids.rm, "10", "400", "BAD");
+    db.create_invoice(InvoiceKind::Purchase, po, "", "B1", "", &[bill(l, "10")]).unwrap();
+    let inv = first_invoice(&db, "purchase")["id"].as_i64().unwrap();
+    let il = db.invoice(inv).unwrap()["lines"][0]["id"].as_i64().unwrap();
+    let send = |db: &mut Db, q: &str, lot: Option<&str>, stock: bool| db.create_note(inv, "", "cracks", stock, &[ReturnLine { line_id: il, qty: d(q), lot: lot.map(Into::into) }]);
+    assert!(msg(send(&mut db, "1", Some("OTHER"), true)).contains("only 0 of what came on this order"));
+    send(&mut db, "4", None, true).unwrap(); // not from OTHER, although that is older
+    db.hold_lot(ids.rm, "BAD", "recheck").unwrap();
+    assert!(msg(send(&mut db, "1", None, true)).contains("on hold"));
+    let lots: Vec<_> = db.lot_balances(ids.rm, false).unwrap().into_iter().map(|b| (b.lot_no, b.qty)).collect();
+    assert_eq!(lots, [("OTHER".to_string(), d("10")), ("BAD".to_string(), d("6"))]);
+    send(&mut db, "6", None, false).unwrap(); // a claim for goods that are not sent back
+    books_ok(&db);
+}
+
+#[test]
+fn notes_settle_the_invoice() {
+    let (mut db, ids) = setup();
+    db.opening_stock(ids.riv, d("1000"), d("1"), "A").unwrap();
+    let back = |line_id, q: &str| [ReturnLine { line_id, qty: d(q), lot: None }];
+    // 33.41 each makes 100 in all, but three notes of 33 would leave 1 open for ever.
+    let (inv, l) = sold(&mut db, ids.local, ids.riv, "3", "28.31");
+    for _ in 0..3 {
+        db.create_note(inv, "", "damaged", false, &back(l, "1")).unwrap();
+    }
+    assert_eq!((&db.invoice(inv).unwrap()["head"]["balance"], balance(&db, 1100)), (&json!("0"), d("0")));
+
+    // What a customer has already paid for returned goods can settle the next invoice.
+    let (inv, l) = sold(&mut db, ids.local, ids.riv, "100", "10");
+    for part in ["180", "1000"] {
+        db.save_payment(PartyKind::Customer, ids.local, "", 1010, d(part), "", "", &[Allocation { invoice_id: inv, amount: d(part) }]).unwrap();
+    }
+    db.create_note(inv, "", "damaged", false, &back(l, "50")).unwrap();
+    let paid: Vec<_> = db.list_payments("").unwrap().iter().map(|p| (p["amount"].clone(), p["unallocated"].clone())).collect();
+    assert_eq!(paid, [(json!("1000"), json!("590")), (json!("180"), json!("0"))]);
+    assert_eq!(db.invoice(inv).unwrap()["head"]["balance"], "0");
+    books_ok(&db);
+}
+
 #[test]
 fn inspection_holds_and_releases() {
     let (mut db, ids) = setup();

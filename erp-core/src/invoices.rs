@@ -9,9 +9,9 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::accounts::{ac, post, reverse, Entry};
+use crate::accounts::{ac, post, reverse, unmatch_excess, Entry};
 use crate::orders::net;
-use crate::stock::{allocate, insert_move, NewMove};
+use crate::stock::{insert_move, lot_text, lots, NewMove};
 use crate::{doc_date, from_db, money, next_no, not_negative, one, positive, quality, rows, rule, to_db, Db, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +79,8 @@ struct Head<'a> {
     party_ref: &'a str,
     pos: &'a str,
     remarks: &'a str,
+    /// None = what the lines come to, rounded to a rupee.
+    total: Option<Decimal>,
 }
 
 /// Insert the document and its accounting entry. `cost_side` gives the entries
@@ -88,7 +90,7 @@ fn write(conn: &Connection, h: Head, lines: &[Calc], sign: Decimal, tax_accounts
     let taxable: Decimal = lines.iter().map(|l| l.taxable).sum();
     let tax: Vec<Decimal> = (0..3).map(|i| lines.iter().map(|l| l.tax[i]).sum()).collect();
     let raw = taxable + tax.iter().sum::<Decimal>();
-    let total = raw.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero);
+    let total = h.total.unwrap_or_else(|| raw.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero));
     if total.is_zero() {
         return rule("The invoice total is zero.");
     }
@@ -124,15 +126,18 @@ fn write(conn: &Connection, h: Head, lines: &[Calc], sign: Decimal, tax_accounts
     Ok(doc_no)
 }
 
-/// Lots of one item still with the customer for an order: dispatched less returned.
-fn lots_with_customer(conn: &Connection, order_id: i64, item_id: i64) -> Result<Vec<(String, Decimal)>> {
+/// Lots of one item that can still come back on an order: (lot, quantity, cost). After a sale
+/// the customer has them; after a purchase they are what this supplier sent.
+/// `note` is the note being written, which is not saved yet.
+fn lots_moved(conn: &Connection, order_id: i64, item_id: i64, sale: bool, note: &str) -> Result<Vec<(String, Decimal, Decimal)>> {
     let mut st = conn.prepare(
-        "SELECT lot_no, -SUM(qty) FROM stock_moves WHERE item_id=?2 AND (
-            (ref_type='DISPATCH' AND ref_no IN (SELECT doc_no FROM shipments WHERE order_id=?1)) OR
-            (ref_type='SRET' AND ref_no IN (SELECT doc_no FROM invoices WHERE order_id=?1)))
-         GROUP BY lot_no HAVING SUM(qty)<0 ORDER BY MIN(id)",
+        "SELECT lot_no, ?4*SUM(qty), MAX(?4*SUM(value),0) FROM stock_moves WHERE item_id=?2 AND (
+            (ref_type IN ('DISPATCH','GRN') AND ref_no IN (SELECT doc_no FROM shipments WHERE order_id=?1)) OR
+            (ref_type IN ('SRET','PRET') AND (ref_no=?3 OR ref_no IN (SELECT doc_no FROM invoices WHERE order_id=?1))))
+         GROUP BY lot_no HAVING ?4*SUM(qty)>0 ORDER BY MIN(id)",
     )?;
-    let v = st.query_map([order_id, item_id], |r| Ok((r.get(0)?, from_db(r.get(1)?))))?.collect::<rusqlite::Result<_>>()?;
+    let sign = if sale { -1 } else { 1 };
+    let v = st.query_map(params![order_id, item_id, note, sign], |r| Ok((r.get(0)?, from_db(r.get(1)?), from_db(r.get(2)?))))?.collect::<rusqlite::Result<_>>()?;
     Ok(v)
 }
 
@@ -229,12 +234,24 @@ impl Db {
         }
         let taxable: Decimal = lines.iter().map(|l| l.taxable).sum();
         let head = Head { kind: if sale { "SI" } else { "PI" }, party_id, order_id, against_id: None, date: &date, due: &due, party_ref,
-                          pos: if sale { &state } else { &home }, remarks: remarks.trim() };
+                          pos: if sale { &state } else { &home }, remarks: remarks.trim(), total: None };
         let no = if sale {
             write(&tx, head, &lines, Decimal::ONE, ac::OUTPUT, ac::RECEIVABLE, vec![(ac::SALES, None, -taxable)])?
         } else {
             // Clears what the goods receipt booked; any price difference is a variance.
-            let cost = vec![(ac::GRNI, None, at_order_rate), (ac::VARIANCE, None, taxable - at_order_rate)];
+            let more: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM order_lines WHERE order_id=?1 AND billed_qty<>done_qty)", [order_id], |r| r.get(0))?;
+            let booked = if more {
+                at_order_rate
+            } else {
+                // Everything received is now billed: clear all that is left, or paise from rounding stay for ever.
+                from_db(tx.query_row(
+                    "SELECT COALESCE(-SUM(amount),0) FROM posted WHERE account_id=?1 AND ref_no IN
+                        (SELECT doc_no FROM shipments WHERE order_id=?2 UNION SELECT doc_no FROM invoices WHERE order_id=?2)",
+                    [ac::GRNI, order_id],
+                    |r| r.get(0),
+                )?)
+            };
+            let cost = vec![(ac::GRNI, None, booked), (ac::VARIANCE, None, taxable - booked)];
             write(&tx, head, &lines, Decimal::NEGATIVE_ONE, ac::INPUT, ac::PAYABLE, cost)?
         };
         tx.commit()?;
@@ -286,28 +303,40 @@ impl Db {
                 return rule(format!("{code}: only {left} on {doc} can still be returned."));
             }
             if move_stock {
-                let mv = |lot: &str, qty: Decimal, ref_type: &str| {
-                    insert_move(&tx, NewMove { item_id: l.item_id, qty, value: None, ref_type, ref_no: &doc_no, lot, remarks: reason })
+                let mv = |lot: &str, qty: Decimal, value: Option<Decimal>, ref_type: &str| {
+                    insert_move(&tx, NewMove { item_id: l.item_id, qty, value, ref_type, ref_no: &doc_no, lot, remarks: reason })
                 };
-                if sale {
-                    let mut need = qty;
-                    for (lot, out) in lots_with_customer(&tx, order_id, l.item_id)? {
-                        if b.lot.as_deref().is_some_and(|w| w != lot) || need.is_zero() {
-                            continue;
-                        }
-                        let take = need.min(out);
-                        need -= take;
-                        mv(&lot, take, "SRET")?;
+                let here = lots(&tx, l.item_id, false)?;
+                let (mut need, mut held) = (qty, false);
+                for (lot, moved, cost) in lots_moved(&tx, order_id, l.item_id, sale, &doc_no)? {
+                    if b.lot.as_deref().is_some_and(|w| w != lot) {
+                        continue;
+                    }
+                    let stock = here.iter().find(|h| h.lot_no == lot);
+                    held |= stock.is_some_and(|h| h.on_hold);
+                    // Only what came on this order goes back to its supplier, and only if it is still here.
+                    let free = if sale { moved } else { stock.filter(|h| !h.on_hold).map_or(Decimal::ZERO, |h| h.qty.min(moved)) };
+                    let take = need.min(free);
+                    if take.is_zero() {
+                        continue;
+                    }
+                    need -= take;
+                    if sale {
+                        // Back at the cost it left with, so the sale and its return cancel out.
+                        mv(&lot, take, Some(cost * take / moved), "SRET")?;
                         // Returned goods must be checked before they can be sold again.
                         quality::hold(&tx, l.item_id, &lot, take, "Return", &doc_no)?;
+                    } else {
+                        stock_value -= mv(&lot, -take, None, "PRET")?;
                     }
-                    if need > Decimal::ZERO {
-                        return rule(format!("{code}: only {} of that lot went out on this order.", qty - need));
-                    }
-                } else {
-                    for (lot, q) in allocate(&tx, l.item_id, qty, b.lot.as_deref())? {
-                        stock_value -= mv(&lot, -q, "PRET")?;
-                    }
+                }
+                if need > Decimal::ZERO {
+                    let (found, lot) = (qty - need, b.lot.as_deref().map_or(String::new(), |w| format!(" in lot {}", lot_text(w))));
+                    return rule(match (sale, held) {
+                        (true, _) => format!("{code}: only {found} of that lot went out on this order."),
+                        (_, true) => format!("{code}: only {found} can go back now. A lot from this order is on hold until its inspection is done."),
+                        _ => format!("{code}: only {found} of what came on this order is in stock{lot}. For goods that are not, untick 'Send the goods back from stock'."),
+                    });
                 }
             }
             lines.push(l.compute(igst != 0));
@@ -315,14 +344,27 @@ impl Db {
         if lines.is_empty() {
             return rule("Enter a quantity for at least one line.");
         }
+        // The note that returns the last of an invoice also takes the rounding of the notes before
+        // it, or the invoice would stay open by a rupee that nobody can settle.
+        let (qty_left, owed): (i64, i64) = tx.query_row(
+            "SELECT (SELECT SUM(qty) FROM invoice_lines WHERE invoice_id=i.id)
+                    - COALESCE((SELECT SUM(l.qty) FROM invoice_lines l JOIN invoices n ON n.id=l.invoice_id WHERE n.against_id=i.id),0),
+                    i.total - COALESCE((SELECT SUM(total) FROM invoices WHERE against_id=i.id),0)
+             FROM invoices i WHERE i.id=?1",
+            [invoice_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let last = owed > 0 && from_db(qty_left) == lines.iter().map(|l| l.qty).sum::<Decimal>();
         let taxable: Decimal = lines.iter().map(|l| l.taxable).sum();
-        let head = Head { kind: note_kind, party_id, order_id, against_id: Some(invoice_id), date: &date, due: &date, party_ref: &doc, pos: &pos, remarks: reason };
+        let head = Head { kind: note_kind, party_id, order_id, against_id: Some(invoice_id), date: &date, due: &date, party_ref: &doc, pos: &pos, remarks: reason,
+                          total: last.then(|| from_db(owed)) };
         let no = if sale {
             write(&tx, head, &lines, Decimal::NEGATIVE_ONE, ac::OUTPUT, ac::RECEIVABLE, vec![(ac::SALES, None, taxable)])?
         } else {
             let cost = vec![(ac::GRNI, None, -stock_value), (ac::VARIANCE, None, stock_value - taxable)];
             write(&tx, head, &lines, Decimal::ONE, ac::INPUT, ac::PAYABLE, cost)?
         };
+        unmatch_excess(&tx, party_id)?;
         tx.commit()?;
         Ok(no)
     }
