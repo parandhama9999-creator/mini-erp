@@ -191,7 +191,7 @@ export function companyFields(defs, values = {}) {
 async function company(root) {
   const [s, path] = await Promise.all([api('settings'), api('db_path')]), form = companyFields(s.fields, s.values);
   root.append(h('div', { className: 'panel' }, form.node, btn('Save company details', guard(async () => { await api('save_settings', { settings: form.value() }, s); toast('Saved'); await app.start(); }), 'primary')),
-    h('div', { className: 'panel' }, h('h3', {}, 'Data'), h('p', {}, `Database${app.net.there ? ` on ${app.net.name}` : ''}: ${path}`), note('A backup is made automatically at the first sign-in each day, in a "backups" folder beside the database. The last 30 are kept. Set a second folder above, on another drive, so a disk failure cannot take both.'), h('div', { className: 'bar' }, btn('Back up now', guard(async () => toast(`Backup saved${app.net.there ? ` on ${app.net.name}` : ''}: ${await api('backup')}`))),
+    h('div', { className: 'panel' }, h('h3', {}, 'Data'), h('p', {}, `Database${app.net.there ? ` on ${app.net.name}` : ''}: ${path}`), note(`A backup is made automatically on each day that somebody uses Mini ERP, in a "backups" folder beside the database. The last 30 are kept. Set a second folder above, on another drive${app.net.there ? ` of ${app.net.name}` : ''}, so a disk failure cannot take both.`), h('div', { className: 'bar' }, btn('Back up now', guard(async () => toast(`Backup saved${app.net.there ? ` on ${app.net.name}` : ''}: ${await api('backup')}`))),
       btn('Check the books', guard(async () => { const bad = await api('check_books'); dialog('Check the books', bad.length ? h('ul', { className: 'err' }, bad.map((b) => h('li', {}, b))) : h('p', {}, 'Stock, production, receivables, payables and the general ledger all agree.'), null); })))));
 }
 function userDialog(u, roles) {
@@ -223,7 +223,7 @@ async function sharing(root) {
     h('li', {}, 'Windows must treat the office network as private on this PC: Settings, "Network & internet", then the properties of the Wi-Fi or Ethernet connection. Choose "Private" only for a network that you trust, never for one in a café or hotel.'), h('li', {}, 'Both PCs must be on the same network. Guest Wi-Fi is usually a separate one.'))));
   const watch = async () => {
     if (!root.isConnected) return; // another screen is open
-    try { const now = await api('share_status'); if (now.code !== s.code) return; list(now.pcs); } catch { return; }
+    try { const now = await api('share_status'); if (now.code !== s.code) return app.show(); list(now.pcs); } catch { return; }
     setTimeout(watch, 5000);
   };
   setTimeout(watch, 5000);
