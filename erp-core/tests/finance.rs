@@ -106,6 +106,91 @@ fn returns_and_notes() {
     books_ok(&db);
 }
 
+/// One order line, shipped and billed in full. Returns (invoice id, invoice line id).
+fn sold(db: &mut Db, party: i64, item: i64, qty: &str, rate: &str) -> (i64, i64) {
+    let (id, l) = order(db, OrderKind::Sales, party, item, qty, rate);
+    ship(db, id, vec![line(l, qty)], "").unwrap();
+    db.create_invoice(InvoiceKind::Sales, id, "", "", "", &[bill(l, qty)]).unwrap();
+    let inv = first_invoice(db, "sales")["id"].as_i64().unwrap();
+    (inv, db.invoice(inv).unwrap()["lines"][0]["id"].as_i64().unwrap())
+}
+
+#[test]
+fn bills_in_parts_clear_all_that_was_received() {
+    let (mut db, ids) = setup();
+    // 301.01 received, but 3 x 100.34 billed: the paisa is a variance, not something still unbilled.
+    let (po, l) = receive(&mut db, &ids, ids.rm, "3", "100.335", "H1");
+    for no in ["B1", "B2", "B3"] {
+        db.create_invoice(InvoiceKind::Purchase, po, "", no, "", &[bill(l, "1")]).unwrap();
+    }
+    assert_eq!((balance(&db, 2200), balance(&db, 5120)), (d("0"), d("0.01")));
+    books_ok(&db);
+}
+
+#[test]
+fn customer_returns_undo_the_dispatch() {
+    let (mut db, ids) = setup();
+    db.opening_stock(ids.riv, d("100"), d("1"), "A").unwrap();
+    db.opening_stock(ids.riv, d("60"), d("2"), "B").unwrap();
+    db.save_order(&new_order(OrderKind::Sales, ids.local, vec![nl(ids.riv, "80", "10"), nl(ids.riv, "80", "11")])).unwrap();
+    let id = db.list_orders(OrderKind::Sales, "").unwrap()[0].id;
+    let ls: Vec<i64> = db.order_lines(id).unwrap().iter().map(|l| l.id).collect();
+    ship(&mut db, id, vec![line(ls[0], "80"), line(ls[1], "80")], "").unwrap();
+    db.create_invoice(InvoiceKind::Sales, id, "", "", "", &[bill(ls[0], "80"), bill(ls[1], "80")]).unwrap();
+    let inv = first_invoice(&db, "sales")["id"].as_i64().unwrap();
+    let back: Vec<_> = db.invoice(inv).unwrap()["lines"].as_array().unwrap().iter().map(|l| ReturnLine { line_id: l["id"].as_i64().unwrap(), qty: d("80"), lot: None }).collect();
+    db.create_note(inv, "", "wrong size", true, &back).unwrap();
+    // At the cost it left with, although no stock was left to take an average from,
+    // and never more of a lot than went out, although two lines share the lots.
+    assert_eq!((db.stock_position("FG-RIV").unwrap()[0]["value"].clone(), balance(&db, 5000)), (json!("220"), d("0")));
+    let lots: Vec<_> = db.lot_balances(ids.riv, false).unwrap().into_iter().map(|b| (b.lot_no, b.qty)).collect();
+    assert_eq!(lots, [("A".to_string(), d("100")), ("B".to_string(), d("60"))]);
+    books_ok(&db);
+}
+
+#[test]
+fn a_supplier_gets_back_only_what_it_sent() {
+    let (mut db, ids) = setup();
+    receive(&mut db, &ids, ids.rm, "10", "400", "OTHER");
+    let (po, l) = receive(&mut db, &ids, ids.rm, "10", "400", "BAD");
+    db.create_invoice(InvoiceKind::Purchase, po, "", "B1", "", &[bill(l, "10")]).unwrap();
+    let inv = first_invoice(&db, "purchase")["id"].as_i64().unwrap();
+    let il = db.invoice(inv).unwrap()["lines"][0]["id"].as_i64().unwrap();
+    let send = |db: &mut Db, q: &str, lot: Option<&str>, stock: bool| db.create_note(inv, "", "cracks", stock, &[ReturnLine { line_id: il, qty: d(q), lot: lot.map(Into::into) }]);
+    assert!(msg(send(&mut db, "1", Some("OTHER"), true)).contains("only 0 of what came on this order"));
+    send(&mut db, "4", None, true).unwrap(); // not from OTHER, although that is older
+    db.hold_lot(ids.rm, "BAD", "recheck").unwrap();
+    assert!(msg(send(&mut db, "1", None, true)).contains("on hold"));
+    let lots: Vec<_> = db.lot_balances(ids.rm, false).unwrap().into_iter().map(|b| (b.lot_no, b.qty)).collect();
+    assert_eq!(lots, [("OTHER".to_string(), d("10")), ("BAD".to_string(), d("6"))]);
+    send(&mut db, "6", None, false).unwrap(); // a claim for goods that are not sent back
+    books_ok(&db);
+}
+
+#[test]
+fn notes_settle_the_invoice() {
+    let (mut db, ids) = setup();
+    db.opening_stock(ids.riv, d("1000"), d("1"), "A").unwrap();
+    let back = |line_id, q: &str| [ReturnLine { line_id, qty: d(q), lot: None }];
+    // 33.41 each makes 100 in all, but three notes of 33 would leave 1 open for ever.
+    let (inv, l) = sold(&mut db, ids.local, ids.riv, "3", "28.31");
+    for _ in 0..3 {
+        db.create_note(inv, "", "damaged", false, &back(l, "1")).unwrap();
+    }
+    assert_eq!((&db.invoice(inv).unwrap()["head"]["balance"], balance(&db, 1100)), (&json!("0"), d("0")));
+
+    // What a customer has already paid for returned goods can settle the next invoice.
+    let (inv, l) = sold(&mut db, ids.local, ids.riv, "100", "10");
+    for part in ["180", "1000"] {
+        db.save_payment(PartyKind::Customer, ids.local, "", 1010, d(part), "", "", &[Allocation { invoice_id: inv, amount: d(part) }]).unwrap();
+    }
+    db.create_note(inv, "", "damaged", false, &back(l, "50")).unwrap();
+    let paid: Vec<_> = db.list_payments("").unwrap().iter().map(|p| (p["amount"].clone(), p["unallocated"].clone())).collect();
+    assert_eq!(paid, [(json!("1000"), json!("590")), (json!("180"), json!("0"))]);
+    assert_eq!(db.invoice(inv).unwrap()["head"]["balance"], "0");
+    books_ok(&db);
+}
+
 #[test]
 fn inspection_holds_and_releases() {
     let (mut db, ids) = setup();
@@ -140,6 +225,24 @@ fn journals_are_checked() {
     assert!(db.save_journal("", "x", &[l(1100, "100", "0", None), l(1010, "0", "100", None)]).is_err(), "receivable needs a party");
     db.save_journal("", "Old balance", &[l(1100, "100", "0", Some(ids.cus)), l(3100, "0", "100", None)]).unwrap();
     books_ok(&db);
+
+    // Opening balances are journals too, so the lists by age must count them.
+    db.save_journal("", "Old balance", &[l(3100, "70", "0", None), l(2000, "0", "70", Some(ids.sup))]).unwrap();
+    db.save_payment(PartyKind::Customer, ids.cus, "", 1010, d("40"), "", "", &[]).unwrap();
+    for (report, want) in [("receivables", json!("60")), ("payables", json!("70"))] {
+        let r = db.report(report, "", "", None).unwrap()["rows"][0].clone();
+        assert_eq!((&r["account"], &r["total"]), (&want, &want));
+    }
+    assert!(msg(db.save_payment(PartyKind::Customer, ids.cus, "", 1010, d("0.004"), "", "", &[])).contains("greater than zero"));
+}
+
+#[test]
+fn a_new_account_needs_a_new_code() {
+    let (mut db, _) = setup();
+    assert!(msg(db.save_account(4000, "Scrap sales", "Income", true)).contains("4000 is already used for \"Sales\""));
+    db.save_account(4010, "Scrap sales", "Income", true).unwrap();
+    db.save_account(4010, "Sale of scrap", "Income", false).unwrap();
+    assert!(db.list_accounts().unwrap().iter().any(|a| a["id"] == 4010 && a["name"] == "Sale of scrap"));
 }
 
 #[test]
@@ -165,6 +268,20 @@ fn payroll_uses_attendance() {
 }
 
 #[test]
+fn pay_starts_on_the_joining_date() {
+    let (mut db, _) = setup();
+    let e = json!({ "name": "Meena", "monthly_pay": "30000", "join_date": "2026-11-16", "active": "Yes" });
+    db.save_register("employees", 0, e.as_object().unwrap()).unwrap();
+    let id = db.register_rows("employees", "").unwrap()[0]["id"].as_i64().unwrap();
+    assert!(db.payroll("2026-10").unwrap().is_empty());
+    assert_eq!(db.payroll("2026-11").unwrap()[0]["gross"], "15000");
+    db.mark_attendance(id, "2026-11-10", "A", "").unwrap(); // not here yet, so not counted twice
+    db.mark_attendance(id, "2026-11-20", "A", "").unwrap();
+    let paid_days = |month: &str| db.payroll(month).unwrap()[0]["paid_days"].clone();
+    assert_eq!((paid_days("2026-11"), paid_days("2026-12")), (json!("14"), json!("31")));
+}
+
+#[test]
 fn registers_validate_and_schedule() {
     let (mut db, _) = setup();
     let mut save = |t: &str, v: Value| db.save_register(t, 0, v.as_object().unwrap());
@@ -176,6 +293,36 @@ fn registers_validate_and_schedule() {
     assert!(save("users; DROP TABLE items", json!({})).is_err());
     assert_eq!(db.register_rows("gauges", "").unwrap()[0]["next_due"], "2027-01-01");
     assert!(db.register_rows("leads", "acme").unwrap()[0]["code"].as_str().unwrap().starts_with("LD-"));
+
+    // The form sends every field back as shown, so recording a calibration still holds the old next date.
+    let mut edit = |field: &str, v: &str| {
+        let mut row = db.register_rows("gauges", "").unwrap()[0].as_object().unwrap().clone();
+        row.insert(field.into(), json!(v));
+        db.save_register("gauges", row["id"].as_i64().unwrap(), &row).unwrap();
+        db.register_rows("gauges", "").unwrap()[0]["next_due"].clone()
+    };
+    assert_eq!(edit("last_done", "2026-12-20"), "2027-12-20");
+    assert_eq!(edit("next_due", "2027-06-30"), "2027-06-30", "a date the user chose stays");
+    assert_eq!(edit("name", "Micrometer 0-25"), "2027-06-30");
+}
+
+#[test]
+fn a_reminder_finds_its_row() {
+    let (mut db, _) = setup();
+    let mut save = |t: &str, v: Value| db.save_register(t, 0, v.as_object().unwrap()).unwrap();
+    save("work_centers", json!({ "code": "CH1", "name": "Header" }));
+    save("leads", json!({ "company": "Acme", "stage": "New", "next_due": "2020-01-01" }));
+    save("maintenance", json!({ "work_center_id": "1", "task": "Grease", "next_due": "2020-01-01" }));
+    save("gauges", json!({ "code": "M1", "name": "Micrometer", "next_due": "2020-01-01" }));
+    save("ncrs", json!({ "problem": "Cracks", "disposition": "Pending", "status": "Open", "next_due": "2020-01-01" }));
+    // The lists hold the newest 500 rows, so the screen opens with this text in its search box.
+    let due = db.reminders().unwrap();
+    assert_eq!(due.len(), 4);
+    for r in due {
+        let reg = registers::REGISTERS.iter().find(|x| r["screen"] == x.title).unwrap();
+        let hits = db.register_rows(reg.table, r["find"].as_str().unwrap()).unwrap();
+        assert!(hits.iter().any(|x| x["id"] == r["id"]), "{r}");
+    }
 }
 
 #[test]
@@ -229,4 +376,17 @@ fn sign_in_permissions_and_audit() {
     app.call("login", &json!({ "username": "boss", "password": "unit-test-pass-1" })).unwrap();
     let log = app.call("audit_log", &json!({})).unwrap().to_string();
     assert!(log.contains("save_user") && log.contains("login failed") && !log.contains("unit-test-pass"), "{log}");
+
+    // A change to one's own user counts at once, and a new password does not undo it.
+    app.call("save_user", &json!({ "id": 0, "username": "other", "role": "Admin", "active": true, "password": "unit-test-pass-4" })).unwrap();
+    app.call("save_user", &json!({ "id": 1, "username": "chief", "role": "Viewer", "active": true, "seen": app.seen() })).unwrap();
+    assert!(msg(app.call("list_users", &json!({}))).contains("not allowed"));
+    app.call("change_password", &json!({ "old": "unit-test-pass-1", "new": "unit-test-pass-5" })).unwrap();
+    let me = app.call("login", &json!({ "username": "chief", "password": "unit-test-pass-5" })).unwrap();
+    assert_eq!(me["user"]["role"], "Viewer");
+    app.call("login", &json!({ "username": "other", "password": "unit-test-pass-4" })).unwrap();
+    app.call("save_user", &json!({ "id": 3, "username": "other", "role": "Viewer", "active": false, "seen": app.seen() })).unwrap_err();
+    app.call("save_user", &json!({ "id": 1, "username": "chief", "role": "Admin", "active": true, "seen": app.seen() })).unwrap();
+    app.call("save_user", &json!({ "id": 3, "username": "other", "role": "Admin", "active": false, "seen": app.seen() })).unwrap();
+    assert!(msg(app.call("list_items", &json!({}))).contains("sign in"), "switched off, so signed out");
 }

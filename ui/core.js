@@ -6,7 +6,8 @@ export const tauri = window.__TAURI__;
 export const app = { me: {}, net: {}, show() {}, go() {}, start() {}, signedOut() {}, pulse() {} };
 export const sel = {};      // selected row id per screen, kept across refreshes
 export const searches = {}; // search text per screen
-const filters = {}, sorts = {}, openTab = {};
+export const filters = {};  // chosen filter per screen
+const sorts = {}, openTab = {};
 
 // Every answer comes with the number of the newest change it includes, and each record in it remembers that number.
 // A command that changes a record sends it back as `seen`. If someone else has changed the record since, the command is refused.
@@ -107,12 +108,13 @@ const NUMERIC = ['num', 'money', 'sum', 'signed'];
 function cell([key, , type], r) {
   const v = r[key];
   if (typeof type === 'function') return h('td', {}, type(r));
+  if (type === 'lot' && v != null) return h('td', {}, lotName(v)); // a blank lot has a name too
   if (v == null || v === '') return h('td');
   if (type === 'status') return h('td', {}, chip(v));
   if (type === 'signed') return h('td', { className: 'num ' + (Number(v) < 0 ? 'neg' : 'pos') }, (Number(v) > 0 ? '+' : '') + fmt(v));
   if (type === 'num') return h('td', { className: 'num' }, fmt(v));
   if (type === 'money' || type === 'sum') return h('td', { className: 'num' }, money(v));
-  return h('td', {}, type === 'lot' ? lotName(v) : day(String(v)));
+  return h('td', {}, day(String(v)));
 }
 export function sorted(id, cols, rows) {
   const s = sorts[id], col = s && cols.find((c) => c[0] === s.key);
@@ -203,10 +205,11 @@ export const fields = (...list) => h('div', { className: 'fields' }, list.filter
 export const ask = (title, message, okLabel, fn) => dialog(title, h('p', {}, message), okLabel, fn);
 export const note = (t) => h('p', { className: 'muted' }, t);
 
-export async function lotPicker(itemId) {
-  const lots = await api('lot_balances', { id: itemId });
+// `among`: offer only these lots, e.g. the lines of a goods receipt.
+export async function lotPicker(itemId, auto = 'Oldest first (FIFO)', among = null) {
+  const lots = (await api('lot_balances', { id: itemId })).filter((l) => !among || among.some((m) => m.item_id === itemId && m.lot_no === l.lot_no));
   // Option values are indexes, because a lot number may legitimately be blank.
-  const s = select([['auto', 'Oldest first (FIFO)'], ...lots.map((l, i) => [i, `${lotName(l.lot_no)}: ${fmt(l.qty)}${l.on_hold ? ' (on hold)' : ''}`, l.on_hold])]);
+  const s = select([['auto', auto], ...lots.map((l, i) => [i, `${lotName(l.lot_no)}: ${fmt(l.qty)}${l.on_hold ? ' (on hold)' : ''}`, l.on_hold])]);
   s.lot = () => (s.value === 'auto' ? null : lots[s.value].lot_no);
   s.setAttribute('aria-label', 'Lot');
   return s;
@@ -255,7 +258,7 @@ export function listScreen(o) {
       const text = (searches[t] ?? '').toLowerCase();
       shown = rows.filter((r) => (!o.filter || !filters[t] || r[o.filter] === filters[t]) && (!o.local || Object.values(r).some((v) => String(v ?? '').toLowerCase().includes(text))));
       const tbl = table(o.cols, shown, { id: t, selected: sel[t], mark: o.mark, empty: o.empty ?? 'Nothing found.', cls: o.detail ? '' : 'tall',
-        onSelect: (r) => pick(r), onOpen: (r) => { const b = acts.find((b) => b.a.open); if (b && !b.disabled) b.click(); } });
+        onSelect: (r) => pick(r), onOpen: () => acts.find((b) => b.a.open && !b.disabled)?.click() });
       quiet ? renew(list, tbl) : list.replaceChildren(tbl);
       count.textContent = `${shown.length}${rows.length >= 500 ? '+' : ''} ${shown.length === 1 ? 'entry' : 'entries'}`;
     };

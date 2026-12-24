@@ -35,7 +35,27 @@ fn numbers_run_by_financial_year() {
     let got: Vec<String> = ["2026-03-31", "2026-04-01", "2026-12-31", "2027-01-01", "2027-03-31"].iter().map(|on| sell(&mut db, &ids, ids.local, on)).collect();
     assert_eq!(got, ["SI-25-26-0001", "SI-26-27-0001", "SI-26-27-0002", "SI-26-27-0003", "SI-26-27-0004"]);
     assert!(got.iter().all(|n| n.len() <= 16));
+
+    // An invoice dated ahead is cancelled on its own date, not before it.
+    sell(&mut db, &ids, ids.local, "2999-01-31");
+    let (id, before) = (db.list_invoices("sales", "").unwrap()[0]["id"].as_i64().unwrap(), balance(&db, 1100));
+    db.cancel_invoice(id).unwrap();
+    assert_eq!(balance(&db, 1100), before);
     books_ok(&db);
+}
+
+#[test]
+fn typed_codes_do_not_stop_the_numbering() {
+    let (mut db, _) = setup();
+    let mut save = |v: Value| db.save_register("assets", 0, v.as_object().unwrap());
+    save(json!({ "name": "Header", "status": "In use" })).unwrap();
+    let first = db.register_rows("assets", "").unwrap()[0]["code"].as_str().unwrap().to_string();
+    let series = first.strip_suffix("0001").unwrap();
+    for code in [format!("{first}-B"), format!("{series}0009"), format!("{series}SPARE")] {
+        db.save_register("assets", 0, json!({ "code": code, "name": "Typed", "status": "In use" }).as_object().unwrap()).unwrap();
+    }
+    db.save_register("assets", 0, json!({ "name": "Lathe", "status": "In use" }).as_object().unwrap()).unwrap();
+    assert_eq!(db.register_rows("assets", "Lathe").unwrap()[0]["code"], format!("{series}0010"));
 }
 
 #[test]
@@ -66,15 +86,18 @@ fn an_issued_invoice_never_changes() {
     db.opening_stock(ids.riv, d("100"), d("1"), "A").unwrap();
     let mut p = db.list_parties(PartyKind::Customer, "").unwrap().into_iter().find(|p| p.id == ids.local).unwrap();
     p.address = "12 Old Road".into();
+    p.gstin = "36AAAAA0000A1Z5".into();
     db.save_party(&p).unwrap();
     sell(&mut db, &ids, ids.local, "");
     let id = db.list_invoices("sales", "").unwrap()[0]["id"].as_i64().unwrap();
     p.address = "99 New Road".into();
     p.name = "Renamed Ltd".into();
+    p.gstin = "".into();
     db.save_party(&p).unwrap();
     let mut item = db.get_item(ids.riv).unwrap();
     let was = item.name.clone();
     item.name = "Something else".into();
+    item.uom = "KG".into();
     db.save_item(&item).unwrap();
     db.save_settings(json!({ "company_name": "New Owner Ltd", "state_code": "36", "address": "Plot 7" }).as_object().unwrap()).unwrap();
     let inv = db.invoice(id).unwrap();
@@ -83,6 +106,10 @@ fn an_issued_invoice_never_changes() {
     // It had no company address when issued, so that blank is completed, and only the GSTIN is still missing.
     assert_eq!(inv["company"]["address"], "Plot 7");
     assert_eq!(inv["missing"], json!(["your GSTIN"]));
+    // The registers that a GST return is made from must say what the invoice says.
+    let row = |report: &str| db.report(report, "", "", None).unwrap()["rows"][0].clone();
+    assert_eq!((&row("sales_register")["party"], &row("sales_register")["gstin"]), (&json!("Sample Local Engineering"), &json!("36AAAAA0000A1Z5")));
+    assert_eq!((&row("gst_rates")["type"], &row("hsn")["uom"]), (&json!("Registered (B2B)"), &inv["lines"][0]["uom"]));
 }
 
 #[test]
