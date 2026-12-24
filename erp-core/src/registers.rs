@@ -123,10 +123,16 @@ impl Db {
                     v = if id == 0 { next_no(&self.conn, prefix, reg.table, "code", &crate::today(&self.conn)?)? } else { return rule("The number cannot be blank.") };
                 }
             }
-            // A schedule fills in its own next date.
-            if v.is_empty() && c.0 == "next_due" && reg.cols.iter().any(|c| c.0 == "interval_days") {
+            // A schedule fills in its own next date: when it is blank, and when the last date or
+            // the interval changes but the form still holds the old next date.
+            if c.0 == "next_due" && reg.cols.iter().any(|c| c.0 == "interval_days") {
                 let (last, every) = (opt_date(&self.conn, &text("last_done"))?, text("interval_days").parse::<i64>().unwrap_or(0));
-                if !last.is_empty() && every > 0 {
+                let old: bool = self.conn.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {} WHERE id=?1 AND next_due=?2 AND (last_done<>?3 OR interval_days<>?4))", reg.table),
+                    rusqlite::params![id, v, last, every],
+                    |r| r.get(0),
+                )?;
+                if (v.is_empty() || old) && !last.is_empty() && every > 0 {
                     v = self.conn.query_row("SELECT date(?1, '+' || ?2 || ' days')", (&last, every), |r| r.get(0))?;
                 }
             }
@@ -188,10 +194,10 @@ impl Db {
         let limit: Option<String> = optional(self.conn.query_row("SELECT date(date(now_local()),'+7 days')", [], |r| r.get(0)))?;
         rows(
             &self.conn,
-            "SELECT 'Leads' AS screen, id, 'Follow up ' || company AS what, next_due FROM leads WHERE next_due<>'' AND next_due<=?1 AND stage NOT IN ('Won','Lost')
-             UNION ALL SELECT 'Maintenance', m.id, w.code || ': ' || m.task, m.next_due FROM maintenance m JOIN work_centers w ON w.id=m.work_center_id WHERE m.next_due<>'' AND m.next_due<=?1
-             UNION ALL SELECT 'Gauges & Calibration', id, 'Calibrate ' || code || ' ' || name, next_due FROM gauges WHERE next_due<>'' AND next_due<=?1
-             UNION ALL SELECT 'Non-conformance', id, code || ': ' || problem, next_due FROM ncrs WHERE next_due<>'' AND next_due<=?1 AND status='Open'
+            "SELECT 'Leads' AS screen, id, 'Follow up ' || company AS what, next_due, company AS find FROM leads WHERE next_due<>'' AND next_due<=?1 AND stage NOT IN ('Won','Lost')
+             UNION ALL SELECT 'Maintenance', m.id, w.code || ': ' || m.task, m.next_due, m.task FROM maintenance m JOIN work_centers w ON w.id=m.work_center_id WHERE m.next_due<>'' AND m.next_due<=?1
+             UNION ALL SELECT 'Gauges & Calibration', id, 'Calibrate ' || code || ' ' || name, next_due, code FROM gauges WHERE next_due<>'' AND next_due<=?1
+             UNION ALL SELECT 'Non-conformance', id, code || ': ' || problem, next_due, code FROM ncrs WHERE next_due<>'' AND next_due<=?1 AND status='Open'
              ORDER BY next_due LIMIT 20",
             &[&limit],
         )

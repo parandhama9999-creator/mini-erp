@@ -1,5 +1,7 @@
 //! Bills of material, routings, work orders and job cards.
 
+use std::collections::HashMap;
+
 use rusqlite::{params, Connection, Row};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
@@ -117,6 +119,29 @@ fn wip_value(conn: &Connection, wo_no: &str) -> Result<Decimal> {
         |r| r.get(0),
     )?;
     Ok(from_db(v))
+}
+
+/// Cost of the last `qty` of a material issued to a work order and not returned, from one lot
+/// only if given. What was issued first is used first, so this is what the unused part cost.
+fn last_issued(conn: &Connection, wo_no: &str, item_id: i64, lot: Option<&str>, qty: Decimal) -> Result<Decimal> {
+    let mut st = conn.prepare(
+        "SELECT lot_no, -qty, -value FROM stock_moves WHERE ref_type='ISSUE' AND ref_no=?1 AND item_id=?2 AND (?3 IS NULL OR lot_no=?3) ORDER BY id DESC",
+    )?;
+    let moves: Vec<(String, i64, i64)> = st.query_map(params![wo_no, item_id, lot], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    let (mut returned, mut left, mut cost) = (HashMap::<String, Decimal>::new(), qty.max(Decimal::ZERO), Decimal::ZERO);
+    for (lot, qty, value) in moves {
+        let (qty, back) = (from_db(qty), returned.entry(lot).or_default());
+        if qty < Decimal::ZERO {
+            *back -= qty; // a return undoes the issue of that lot before it
+            continue;
+        }
+        let undone = qty.min(*back);
+        *back -= undone;
+        let take = left.min(qty - undone);
+        left -= take;
+        cost += from_db(value) * take / qty;
+    }
+    Ok(cost)
 }
 
 const WO_SQL: &str = "SELECT w.*, i.code, i.name, i.uom, o.doc_no AS so_no,
@@ -427,7 +452,10 @@ impl Db {
         if qty > out {
             return rule(format!("{}: only {out} of that lot was issued here.", m.code));
         }
-        insert_move(&tx, NewMove { item_id: m.item_id, qty, value: Some(value / out * qty), ref_type: "ISSUE", ref_no: &w.wo_no, lot, remarks: "Returned to stores" })?;
+        let value = if qty == out { value } else { last_issued(&tx, &w.wo_no, m.item_id, Some(lot), qty)? };
+        // The output may already have taken part of this cost, if an older lot comes back.
+        let value = value.min(wip_value(&tx, &w.wo_no)?).max(Decimal::ZERO);
+        insert_move(&tx, NewMove { item_id: m.item_id, qty, value: Some(value), ref_type: "ISSUE", ref_no: &w.wo_no, lot, remarks: "Returned to stores" })?;
         tx.execute("UPDATE wo_materials SET issued_qty=issued_qty-?1 WHERE id=?2", params![to_db(qty)?, m.id])?;
         tx.commit()?;
         Ok(())
@@ -483,13 +511,28 @@ impl Db {
             return rule(format!("The last operation has passed only {} pieces. Log its job card first.", from_db(last_good)));
         }
         self.check_material(wo_id, finished + from_db(op_scrap))?;
+        let mats = self.wo_materials(wo_id)?;
         let status = if produced == w.qty { WoStatus::Completed } else { WoStatus::InProgress };
         let tx = self.conn.transaction()?;
         if good > Decimal::ZERO {
             // Each good piece takes an equal share of the cost still in process,
             // so scrap is absorbed and nothing is left when the order completes.
             let wip = wip_value(&tx, &w.wo_no)?;
-            let value = if produced == w.qty { wip } else { wip * good / (w.qty - w.produced_qty) };
+            let value = if produced == w.qty {
+                wip
+            } else {
+                // Material beyond what the order still needs has no part in this. And a piece
+                // costs at least its own material: the rest may not have been issued yet.
+                let (to_make, used) = (w.qty - w.produced_qty, w.produced_qty + w.scrap_qty + from_db(op_scrap));
+                let (mut own, mut surplus) = (Decimal::ZERO, Decimal::ZERO);
+                for m in &mats {
+                    let unused = m.issued_qty - used * m.qty_per;
+                    let last = |qty: Decimal| last_issued(&tx, &w.wo_no, m.item_id, None, qty);
+                    own += last(unused)? - last(unused - good * m.qty_per)?;
+                    surplus += last(unused - to_make * m.qty_per)?;
+                }
+                ((wip - surplus) * good / to_make).max(own).min(wip)
+            };
             insert_move(&tx, NewMove { item_id: w.item_id, qty: good, value: Some(value), ref_type: "PROD", ref_no: &w.wo_no, lot: &w.out_lot, remarks })?;
             let needs_qc: bool = tx.query_row("SELECT needs_qc FROM items WHERE id=?1", [w.item_id], |r| r.get(0))?;
             if needs_qc {

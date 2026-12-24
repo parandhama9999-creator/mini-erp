@@ -52,12 +52,14 @@ pub(crate) fn post(conn: &Connection, date: &str, kind: &str, ref_no: &str, narr
 }
 
 /// Cancel a voucher by posting its mirror image; the original stays visible.
+/// Dated today, but never before the original, or the books would be wrong in between.
 pub(crate) fn reverse(conn: &Connection, voucher_id: i64, ref_no: &str, why: &str) -> Result<()> {
     let mut st = conn.prepare("SELECT account_id, party_id, -amount FROM voucher_lines WHERE voucher_id=?1")?;
     let entries: Vec<Entry> = st
         .query_map([voucher_id], |r| Ok((r.get(0)?, r.get(1)?, from_db(r.get(2)?))))?
         .collect::<rusqlite::Result<_>>()?;
-    post(conn, &crate::today(conn)?, "Reversal", ref_no, why, &entries)?;
+    let day: String = conn.query_row("SELECT MAX(doc_date, date(now_local())) FROM vouchers WHERE id=?1", [voucher_id], |r| r.get(0))?;
+    post(conn, &day, "Reversal", ref_no, why, &entries)?;
     Ok(())
 }
 
@@ -87,7 +89,7 @@ fn allocate_to(conn: &Connection, payment_id: i64, allocations: &[Allocation]) -
     let mut free = from_db(free);
     let want = if kind == "RC" { "SI" } else { "PI" };
     for a in allocations.iter().filter(|a| !a.amount.is_zero()) {
-        let amount = money(positive(a.amount, "Allocated amount")?);
+        let amount = positive(money(a.amount), "Allocated amount")?;
         let (doc, ikind, iparty, balance): (String, String, i64, i64) = conn.query_row(
             "SELECT doc_no, kind, party_id, balance FROM invoice_balance WHERE id=?1",
             [a.invoice_id],
@@ -104,6 +106,29 @@ fn allocate_to(conn: &Connection, payment_id: i64, allocations: &[Allocation]) -
         }
         free -= amount;
         conn.execute("INSERT INTO allocations (payment_id,invoice_id,amount) VALUES (?1,?2,?3)", params![payment_id, a.invoice_id, to_db(amount)?])?;
+    }
+    Ok(())
+}
+
+/// A note against a paid invoice leaves too much matched to it. That part goes back on
+/// account, latest payment first, so that it can be matched to another invoice.
+pub(crate) fn unmatch_excess(conn: &Connection, party_id: i64) -> Result<()> {
+    let mut st = conn.prepare(
+        "SELECT a.id, a.amount, a.invoice_id, -i.balance FROM allocations a JOIN invoice_balance i ON i.id=a.invoice_id
+         WHERE i.party_id=?1 AND i.balance<0 ORDER BY a.invoice_id, a.id DESC",
+    )?;
+    let matched: Vec<[i64; 4]> = st.query_map([party_id], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))?.collect::<rusqlite::Result<_>>()?;
+    let (mut invoice, mut excess) = (0, 0);
+    for [id, amount, invoice_id, over] in matched {
+        if invoice != invoice_id {
+            (invoice, excess) = (invoice_id, over);
+        }
+        if excess >= amount {
+            conn.execute("DELETE FROM allocations WHERE id=?1", [id])?;
+        } else if excess > 0 {
+            conn.execute("UPDATE allocations SET amount=amount-?1 WHERE id=?2", [excess, id])?;
+        }
+        excess -= amount;
     }
     Ok(())
 }
@@ -196,7 +221,7 @@ impl Db {
     /// to an invoice stays on account as an advance.
     #[allow(clippy::too_many_arguments)]
     pub fn save_payment(&mut self, party: PartyKind, party_id: i64, date: &str, account_id: i64, amount: Decimal, reference: &str, remarks: &str, allocations: &[Allocation]) -> Result<String> {
-        let amount = money(positive(amount, "Amount")?);
+        let amount = positive(money(amount), "Amount")?;
         let ok: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM parties WHERE id=?1 AND kind=?2)", params![party_id, party.code()], |r| r.get(0))?;
         if !ok {
             return rule(format!("Select a {}.", party.label().to_lowercase()));
@@ -219,6 +244,7 @@ impl Db {
         let id = tx.last_insert_rowid();
         post(&tx, &date, label, &no, reference.trim(), &[(account_id, None, amount * sign), (control, Some(party_id), -amount * sign)])?;
         allocate_to(&tx, id, allocations)?;
+        unmatch_excess(&tx, party_id)?; // older versions left it on the invoice
         tx.commit()?;
         Ok(no)
     }

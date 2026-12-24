@@ -1,5 +1,5 @@
 // The frame around the screens: sign-in, navigation, search and the dashboard.
-import { $, api, app, ask, btn, canRead, check, dialog, fields, guard, h, live, money, note, searches, seenOf, sel, table, tauri, text, toast } from './core.js';
+import { $, api, app, ask, btn, canRead, check, dialog, fields, filters, guard, h, live, money, note, searches, seenOf, sel, table, tauri, text, toast } from './core.js';
 import trade from './trade.js';
 import plant, { trace } from './plant.js';
 import office, { companyFields, registerScreens } from './office.js';
@@ -63,7 +63,7 @@ async function dashboard(root) {
     card('Waiting for inspection', d.pending_qc, 'Inspections'), ...(d.money ? [card('Dispatched, not invoiced', d.to_invoice, 'Sales Invoices')] : [])));
   if (d.sales?.some((r) => Number(r.amount))) root.append(salesChart(d.sales));
   root.append(h('div', { className: 'split' },
-    h('div', {}, h('h3', {}, 'Due now or within 7 days'), table([['what', 'What'], ['next_due', 'Due']], d.reminders, { empty: 'No follow-ups, maintenance, calibration or actions due.', onSelect: (r) => app.go(r.screen, r.id) })),
+    h('div', {}, h('h3', {}, 'Due now or within 7 days'), table([['what', 'What'], ['next_due', 'Due']], d.reminders, { empty: 'No follow-ups, maintenance, calibration or actions due.', onSelect: (r) => app.go(r.screen, r.id, r.find) })),
     h('div', {}, h('h3', {}, 'To make or buy'), table([['action', 'Action'], ['code', 'Item'], ['name', 'Description'], ['suggest', 'Quantity', 'num'], ['uom', 'Unit']], d.shortages, { empty: 'Stock and open orders cover all demand.', onSelect: () => app.go('Planning') }))));
 }
 
@@ -149,9 +149,9 @@ app.show = async () => {
   try { await SCREENS[name](root); } catch (e) { root.failed = !!live.lost; root.append(h('p', { className: 'err' }, String(e))); }
   if (mine === turn && $('main')) $('main').replaceChildren(root); // ignore a slow screen the user already left
 };
+// Open a screen, at one row or search if given. What was searched or filtered there before must not hide it.
 app.go = (name, id, search) => {
-  if (id != null) sel[name] = id;
-  if (search != null) { searches[name] = search; delete sel[name]; }
+  if (id != null || search != null) { searches[name] = search ?? ''; sel[name] = id; delete filters[name]; }
   const hash = '#' + encodeURIComponent(name);
   if (location.hash === hash) return route();
   location.hash = hash; // so the Back button works
@@ -173,8 +173,7 @@ function globalSearch() {
     hits.replaceChildren(...(!found ? [] : found.length ? found.map((f) => btn(h('span', {}, h('b', {}, f.label), ' ', f.detail, ' ', h('small', {}, f.screen)), () => {
       box.value = ''; close();
       if (f.screen === 'Traceability') return trace(f.id, f.label, 'back');
-      searches[f.screen] = f.label;
-      app.go(f.screen, f.id);
+      app.go(f.screen, f.id, f.label);
     })) : [note('Nothing found.')]));
   }), 200); };
   const wrap = h('div', { className: 'find' }, box, hits);

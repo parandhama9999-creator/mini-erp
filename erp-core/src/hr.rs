@@ -57,7 +57,7 @@ impl Db {
     }
 
     /// Pay for a month: posted payslips, or a preview for everyone not posted yet.
-    /// Only days marked absent (or half) are deducted.
+    /// Only days marked absent (or half) and days before joining are deducted.
     pub fn payroll(&self, month: &str) -> Result<Vec<Value>> {
         let days = self.month_days(month)?;
         let mut out = rows(
@@ -67,10 +67,12 @@ impl Db {
              FROM payslips s JOIN employees e ON e.id=s.employee_id WHERE s.month=?1 ORDER BY e.code",
             &[&month],
         )?;
+        // The joining date is blank or YYYY-MM-DD, so it can be compared as text.
         let mut st = self.conn.prepare(
             "SELECT e.id, e.code, e.name, e.designation, e.monthly_pay, e.deductions,
-                    COALESCE((SELECT SUM(CASE status WHEN 'A' THEN 2 WHEN 'H' THEN 1 ELSE 0 END) FROM attendance WHERE employee_id=e.id AND substr(day,1,7)=?1),0)
-             FROM employees e WHERE e.active='Yes' AND NOT EXISTS(SELECT 1 FROM payslips WHERE employee_id=e.id AND month=?1) ORDER BY e.code",
+                    COALESCE((SELECT SUM(CASE status WHEN 'A' THEN 2 WHEN 'H' THEN 1 ELSE 0 END) FROM attendance WHERE employee_id=e.id AND substr(day,1,7)=?1 AND day>=e.join_date),0)
+                    + CASE WHEN substr(e.join_date,1,7)=?1 THEN 2*(substr(e.join_date,9)-1) ELSE 0 END
+             FROM employees e WHERE e.active='Yes' AND substr(e.join_date,1,7)<=?1 AND NOT EXISTS(SELECT 1 FROM payslips WHERE employee_id=e.id AND month=?1) ORDER BY e.code",
         )?;
         type Row = (i64, String, String, String, i64, i64, i64);
         let people: Vec<Row> = st

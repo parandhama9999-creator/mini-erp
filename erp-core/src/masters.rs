@@ -205,6 +205,7 @@ impl Db {
                   + (SELECT COUNT(*) FROM stock_moves WHERE item_id=?1)
                   + (SELECT COUNT(*) FROM boms WHERE parent_id=?1 OR component_id=?1)
                   + (SELECT COUNT(*) FROM work_orders WHERE item_id=?1)
+                  + (SELECT COUNT(*) FROM wo_materials WHERE item_id=?1)
                   + (SELECT COUNT(*) FROM routings WHERE item_id=?1)
                   + (SELECT COUNT(*) FROM quality_plans WHERE item_id=?1)
                   + (SELECT COUNT(*) FROM ncrs WHERE item_id=?1)",
@@ -212,7 +213,7 @@ impl Db {
             |r| r.get(0),
         )?;
         if used > 0 {
-            return rule("Item is used in orders, stock, BOMs, routings or quality records and cannot be deleted.");
+            return rule("Item is used in orders, stock, BOMs, work orders, routings or quality records and cannot be deleted.");
         }
         self.conn.execute("DELETE FROM items WHERE id=?1", [id])?;
         Ok(())
