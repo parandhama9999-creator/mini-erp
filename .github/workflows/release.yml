@@ -1,0 +1,63 @@
+name: Release
+
+# Makes a draft release from the installer of a build of main. Nobody else sees a draft: fill in what is new, then publish it.
+# To start it: Actions, Release, Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: The address of the build's page, or the number at its end
+        required: true
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  draft:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BUILD: ${{ inputs.build }}
+    steps:
+      - name: Take the installer from a build of main that passed
+        run: |
+          id=${BUILD##*/}
+          commit=$(gh api "repos/$GH_REPO/actions/runs/$id" --jq 'select(.name == "Build" and .event == "push" and .head_branch == "main" and .conclusion == "success").head_sha')
+          if [ -z "$commit" ]; then echo "::error::This is not a build of main that passed: $id"; exit 1; fi
+          version=$(gh api "repos/$GH_REPO/contents/erp-app/tauri.conf.json?ref=$commit" -H "Accept: application/vnd.github.raw" | jq -er .version)
+          if gh release view "v$version" > view.txt 2>&1; then echo "::error::There is a release or a draft of $version already."; exit 1; fi
+          gh run download "$id" --name installer --dir out
+          echo "COMMIT=$commit" >> "$GITHUB_ENV"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Check the installer against the checksum from the build
+        working-directory: out
+        run: |
+          tr -d '\r' < SHA256SUMS.txt | tee sums.txt
+          grep -q "  MiniERP-$VERSION-setup.exe$" sums.txt
+          sha256sum --check --strict sums.txt
+      - name: Make the draft
+        run: |
+          site=https://github.com/$GH_REPO
+          cat > notes.md <<END
+          **What is new**
+
+          - (fill this in)
+
+          **To update from an older version:** close Mini ERP, then download and open \`MiniERP-$VERSION-setup.exe\`. Your data stays where it is.
+
+          **To install for the first time:** open the same file. On first start it asks for your company and an administrator password. There is no default password.
+
+          The installer is not signed with a publisher certificate yet, so Windows may show "Windows protected your PC". Before you continue, check that the file is the original one:
+
+              Get-FileHash .\\MiniERP-$VERSION-setup.exe
+
+              SHA-256: $(cut -c1-64 out/sums.txt)
+
+          You may try it free for 30 days. After that you need a paid licence, see [LICENSE.txt]($site/blob/main/LICENSE.txt).
+
+          Please read what this version [does not cover]($site#gst-and-record-keeping), such as e-invoices and e-way bills, before you use it for real filings.
+          END
+          gh release create "v$VERSION" --draft --target "$COMMIT" --title "Mini ERP $VERSION" --notes-file notes.md "out/MiniERP-$VERSION-setup.exe" out/SHA256SUMS.txt
